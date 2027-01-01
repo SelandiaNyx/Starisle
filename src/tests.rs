@@ -705,8 +705,8 @@ fn identify_versions_without_matching_every_game_exe() {
     let c = win_game(root, "东风 V1.0.0");
     let old = Identity::read(&a);
     let new = Identity::read(&b);
-    assert_eq!(old.label(), "v0.9.3");
-    assert_eq!(new.label(), "v1.0.0");
+    assert_eq!(old.label(), "V0.9.3");
+    assert_eq!(new.label(), "V1.0.0");
     assert!(new.matches(&old));
     assert!(!Identity::read(&c).matches(&old));
     assert!(old.warning(&new).contains("更早"));
@@ -717,7 +717,7 @@ fn identify_versions_without_matching_every_game_exe() {
     }
     assert!(Identity::read(&b).matches(&Identity::read(&c)));
     b.origin = Some((root.join("北风 V2.5.0.zip"), "Game.exe".into()));
-    assert_eq!(Identity::read(&b).label(), "v2.5.0");
+    assert_eq!(Identity::read(&b).label(), "V2.5.0");
     let p = b.exe.parent().unwrap();
     assert!(!import::scan(p, root, &[], true).unwrap().batch);
     assert!(import::scan(p, root, &[], false).is_err());
@@ -850,4 +850,207 @@ fn update_shared_game_reload_switch_back_and_restore() {
     upgrade::switch(current, 0).unwrap();
     assert_eq!(current.previous.len(), 1);
     assert!(current.previous[0].previous.is_empty())
+}
+
+#[test]
+#[ignore = "Read only, requires STARISLE_READONLY_REPORT. Print only aggregate counts."]
+fn readonly_versions() {
+    let root = PathBuf::from(std::env::var_os("STARISLE_READONLY_REPORT").unwrap());
+    let games: Library =
+        serde_json::from_slice(&fs::read(root.join("library.json")).unwrap()).unwrap();
+    let mut counts = std::collections::BTreeMap::new();
+    let mut conflicts = 0;
+    for mut g in games.games {
+        g.detect_version();
+        let hinted = crate::game_version::title_parts(&g.title).1;
+        let key = match &g.game_version {
+            Some(v) => {
+                if hinted.is_some_and(|n| !n.eq_ignore_ascii_case(&v.value)) {
+                    conflicts += 1
+                }
+                if v.source.starts_with("Unity") {
+                    if v.source.ends_with("unity3d") {
+                        "Unity packed"
+                    } else {
+                        "Unity loose"
+                    }
+                } else if v.source.contains("System.json") || v.source.contains("package.json") {
+                    "RPG/config"
+                } else if v.source.contains(".exe") {
+                    "exe"
+                } else {
+                    "other"
+                }
+            }
+            None if hinted.is_some() => "name only",
+            None => "unknown",
+        };
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    println!("Version sources {counts:?}, conflicts {conflicts}");
+}
+
+#[test]
+fn file_version_beats_folder_without_renaming_or_duplicating() {
+    let Temp(ref root) = Temp::make();
+    let named = win_game(root, "龙与地下城 [V1.2.1]");
+    let d = named.exe.parent().unwrap();
+    fs::write(d.join("version.txt"), "\u{feff}Version: 1.3\r\n").unwrap();
+    let g = import::candidate(&named.exe, true).unwrap();
+    assert_eq!(g.title, "龙与地下城 [V1.2.1]");
+    assert_eq!(g.display_title(), "龙与地下城 V1.3");
+    assert!(g.version_note().contains("V1.2.1"));
+    assert_eq!(Identity::read(&g).label(), "V1.3");
+    assert_eq!(Identity::read(&g).source(), "version.txt");
+    for (title, expected) in [
+        ("龙与地下城", "龙与地下城 V1.3"),
+        ("龙与地下城 ver.1.3", "龙与地下城 V1.3"),
+        ("龙与地下城V1.3", "龙与地下城 V1.3"),
+        ("龙与地下城（V1.2） 中文版", "龙与地下城 中文版 V1.3"),
+        ("龙与地下城 2", "龙与地下城 2 V1.3"),
+        ("Dragon 2.v1.3", "Dragon 2 V1.3"),
+    ] {
+        let mut alias = g.clone();
+        alias.title = title.into();
+        assert_eq!(alias.display_title(), expected)
+    }
+    assert!(named.exe.is_file());
+}
+#[test]
+fn metadata_update_and_rollback_keep_each_original_version() {
+    let Temp(ref root) = Temp::make();
+    let mut releases = vec![];
+    for (folder, version) in [("a", "1.2.1"), ("b", "1.3"), ("c", "1.10"), ("d", "1.9")] {
+        let p = root.join(folder);
+        let g = win_game(&p, "龙与地下城");
+        let dir = g.exe.parent().unwrap();
+        fs::create_dir_all(dir.join("www/data")).unwrap();
+        fs::write(
+            dir.join("www/data/System.json"),
+            format!(r#"{{"gameTitle":"Demo Ver.{version}","versionId":8810422}}"#),
+        )
+        .unwrap();
+        releases.push(
+            import::scan(dir, root, &[], true).unwrap().groups[0]
+                .choose(None)
+                .unwrap(),
+        )
+    }
+    let new = Identity::read(&releases[2]);
+    assert!(new.warning(&Identity::read(&releases[3])).contains("较新"));
+    let a = Identity::read(&releases[0]);
+    let b = Identity::read(&releases[1]);
+    assert!(b.matches(&a) && b.warning(&a).contains("较新"));
+    let mut g = upgrade::replace(
+        root,
+        releases.remove(0),
+        releases.remove(0),
+        &Choices::default(),
+    );
+    assert_eq!(g.display_title(), "龙与地下城 V1.3");
+    assert_eq!(g.title, "龙与地下城");
+    upgrade::switch(&mut g, 0).unwrap();
+    assert_eq!(g.display_title(), "龙与地下城 V1.2.1");
+    let lib = Library {
+        games: vec![g],
+        version: 4,
+        ..Default::default()
+    };
+    lib.save(root).unwrap();
+    let read = Library::load(root).unwrap();
+    assert_eq!(read.games[0].previous[0].display_title(), "龙与地下城 V1.3")
+}
+#[test]
+fn skipped_engine_versions_and_version_id_keep_name_intact() {
+    let Temp(ref root) = Temp::make();
+    let mut g = mv(root, "原名 V2.01", "1.6.2");
+    let d = g.exe.parent().unwrap().to_path_buf();
+    fs::create_dir_all(d.join("www/data")).unwrap();
+    fs::write(
+        d.join("www/data/System.json"),
+        br#"{"gameTitle":"Custom","versionId":7890998}"#,
+    )
+    .unwrap();
+    fs::write(
+        d.join("version.txt"),
+        b"Unity 2022.3.61f1\nRPG Maker MV 1.6.2",
+    )
+    .unwrap();
+    fs::write(root.join("outside"), b"1.2.3").unwrap();
+    std::os::unix::fs::symlink(root.join("outside"), d.join("Version.txt")).unwrap();
+    g.detect_version();
+    assert!(g.game_version.is_none());
+    assert_eq!(g.display_title(), "原名 V2.01");
+    fs::write(
+        d.join("package.json"),
+        br#"{"name":"sample","version":"1.06"}"#,
+    )
+    .unwrap();
+    g.detect_version();
+    assert_eq!(g.display_title(), "原名 V1.06");
+    fs::write(
+        d.join("www/data/System.json"),
+        br#"{"gameVersion":"V1.07","versionId":90125}"#,
+    )
+    .unwrap();
+    g.detect_version();
+    assert_eq!(g.display_title(), "原名 V1.07");
+}
+#[test]
+fn packed_version_detected_after_extract_and_batch_keeps_archive_name() {
+    let Temp(ref root) = Temp::make();
+    let dir = root.join("source");
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("Game.exe"), b"MZ").unwrap();
+    fs::write(dir.join("Game.ini"), "[Game]\nVersion=1.03\n").unwrap();
+    let folder = root.join("archives");
+    fs::create_dir(&folder).unwrap();
+    let archive = folder.join("整洁的标题.zip");
+    assert!(Command::new("bsdtar")
+        .current_dir(&dir)
+        .arg("-acf")
+        .arg(&archive)
+        .args(["Game.exe", "Game.ini"])
+        .status()
+        .unwrap()
+        .success());
+    let dest = root.join("dest");
+    let pending = import::scan(&archive, &dest, &[], true).unwrap();
+    assert_eq!(
+        pending.groups[0].choices[0].display_title(),
+        "整洁的标题 V1.03"
+    );
+    let batch = import::scan(&folder, &dest, &[], false).unwrap();
+    let expanded = import::expand(vec![batch.groups[0].choose(None).unwrap()], &dest);
+    assert_eq!(expanded.games[0].display_title(), "整洁的标题 V1.03")
+}
+
+#[test]
+fn pe_product_version_is_distinct_from_engine_and_library_versions() {
+    let Temp(ref root) = Temp::make();
+    let mut g = win_game(root, "Demo");
+    let install = |name: &str, release: &str| {
+        let mut pe = icon_host();
+        pe.truncate(608);
+        let info =
+            format!("ProductName\0{name}\0ProductVersion\0{release}\0FileVersion\x009.8.7\0")
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>();
+        pe[528..532].copy_from_slice(&16u32.to_le_bytes());
+        pe[328..332].copy_from_slice(&(96 + info.len() as u32).to_le_bytes());
+        pe[588..592].copy_from_slice(&(info.len() as u32).to_le_bytes());
+        pe.extend(info);
+        fs::write(root.join("Demo/Game.exe"), pe).unwrap()
+    };
+    install("Demo", "1.2.1");
+    g.detect_version();
+    assert_eq!(g.display_title(), "Demo V1.2.1");
+    install("NW.js", "0.85.0");
+    g.detect_version();
+    assert_eq!(g.display_title(), "Demo");
+    install("Demo", "2022.3.62.7762112");
+    g.engine = "Unity".into();
+    g.detect_version();
+    assert_eq!(g.display_title(), "Demo");
 }

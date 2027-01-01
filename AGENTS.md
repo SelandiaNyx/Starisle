@@ -19,3 +19,9 @@ STARISLE_HOME="$(mktemp -d)" dbus-run-session -- ./target/release/starisle
 ```
 
 最后一条命令在独立的临时数据目录和 D-Bus 会话内启动，适合测试导入与更新。使用自建模拟游戏和前缀。Git 仓库只备份软件项目，调试记录、真实游戏、存档、私有配置、前缀、组件仓库与运行器留在用户的数据目录。分享日志前检查用户名、私有路径和参数。
+
+## 版本号约定
+
+星屿使用三段版本号。第一段用于大版本换代，第二段用于重要功能更新，第三段用于错误修复。升高任一段时将后续段归零。请同步更新 Cargo.toml、Cargo.lock、README 和对应发布标签。界面从 CARGO_PKG_VERSION 读取启动器版本。
+
+游戏名称保留原始目录名、压缩包名或用户编辑的名称。游戏自身的版本单独存放在 game_version，显示时使用 display_title 或 game_heading。游戏版本可为两段、三段或四段，保留作者写的前导零。识别逻辑见 src/game_version.rs 和 src/game_version/unity.rs。请区分游戏、引擎与启动器的版本。

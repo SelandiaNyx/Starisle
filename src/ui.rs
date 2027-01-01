@@ -50,6 +50,7 @@ pub struct Ui {
     checking: Cell<bool>,
     reports: RefCell<Option<Vec<crate::sharing::Report>>>,
     indexing: Cell<bool>,
+    refreshing_versions: Cell<bool>,
     rescan: Cell<bool>,
 }
 fn area(o: Orientation, s: i32, css: &str) -> Row {
@@ -90,6 +91,36 @@ fn one(t: &str, c: &str) -> Label {
     l.set_max_width_chars(1);
     l.set_hexpand(true);
     l
+}
+fn game_heading(g: &Game, style: &str) -> Row {
+    let large = style == "display";
+    let line = h(if large { 12 } else { 6 });
+    line.set_hexpand(true);
+    let (base, version) = g.display_parts();
+    let title = txt(&base, style);
+    title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.set_max_width_chars(if large { 42 } else { 36 });
+    line.append(&title);
+    if let Some(value) = version {
+        let badge = txt(
+            &value,
+            if large {
+                "release-large"
+            } else {
+                "release-number"
+            },
+        );
+        badge.set_valign(Align::Center);
+        badge.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        badge.set_max_width_chars(if large { 23 } else { 14 });
+        line.append(&badge);
+    }
+    line.set_tooltip_text(Some(&format!(
+        "{}\n{}",
+        g.display_title(),
+        g.version_note()
+    )));
+    line
 }
 fn wrapped(t: &str, c: &str) -> Label {
     let l = txt(t, c);
@@ -299,6 +330,7 @@ impl Ui {
             storing: Cell::new(false),
             reports: RefCell::new(None),
             indexing: Cell::new(false),
+            refreshing_versions: Cell::new(false),
             rescan: Cell::new(false),
         });
         let weak = Rc::downgrade(&ui);
@@ -315,11 +347,60 @@ impl Ui {
             glib::Propagation::Proceed
         });
         ui.build();
+        ui.refresh_versions();
         ui.extract_games(false);
         if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "sharing") {
             ui.open_sharing()
         }
         ui
+    }
+    // Shared and archived editions also contain independent release metadata.
+    // Merge by installation id and path so a concurrent edit is never replaced.
+    fn refresh_versions(self: &App) {
+        let games = self.lib.borrow().games.clone();
+        if games.is_empty() || self.refreshing_versions.replace(true) {
+            return;
+        }
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let changes = gio::spawn_blocking(move || {
+                let mut changes = std::collections::HashMap::new();
+                for g in games
+                    .iter()
+                    .flat_map(|g| std::iter::once(g).chain(&g.previous))
+                {
+                    if !g.exe.is_file() {
+                        continue;
+                    }
+                    let found = crate::game_version::detect(g);
+                    if g.game_version != found {
+                        changes.insert(g.id.clone(), (g.exe.clone(), found));
+                    }
+                }
+                changes
+            })
+            .await;
+            ui.refreshing_versions.set(false);
+            let Ok(changes) = changes else { return };
+            if changes.is_empty() || !ui.win.is_visible() {
+                return;
+            }
+            let apply = |g: &mut Game| {
+                if let Some((path, value)) = changes.get(&g.id) {
+                    if *path == g.exe {
+                        g.game_version = value.clone()
+                    }
+                }
+            };
+            if ui.update(|db| {
+                for game in &mut db.games {
+                    apply(game);
+                    game.previous.iter_mut().for_each(&apply);
+                }
+            }) {
+                ui.render()
+            }
+        });
     }
     fn build(self: &App) {
         let bar = area(H, 0, "bar");
@@ -545,7 +626,7 @@ impl Ui {
         row.append(&icon("settings", 19, 0));
         row.append(&txt("启动器设置", ""));
         row.append(&space());
-        row.append(&txt(concat!("v", env!("CARGO_PKG_VERSION")), "small"));
+        row.append(&txt(concat!("V", env!("CARGO_PKG_VERSION")), "small"));
         settings.set_child(Some(&row));
         let ui = self.clone();
         settings.connect_clicked(move |_| ui.settings());
@@ -582,6 +663,7 @@ impl Ui {
                 meets(g, self.tab.get())
                     && (query.is_empty()
                         || g.title.to_lowercase().contains(&query)
+                        || g.display_title().to_lowercase().contains(&query)
                         || g.engine.to_lowercase().contains(&query))
             })
             .collect();
@@ -772,9 +854,7 @@ impl Ui {
                 "已入库"
             };
             content.append(&txt(status, "kicker"));
-            let title = one(&g.title, "display");
-            title.set_tooltip_text(Some(&g.title));
-            content.append(&title);
+            content.append(&game_heading(g, "display"));
             let mut details = vec![g.runner.name().to_owned()];
             if !g.engine.is_empty() {
                 details.push(g.engine.clone())
@@ -862,7 +942,7 @@ impl Ui {
     fn select(self: &App, b: &Button, g: &Game) {
         let ui = self.clone();
         let id = g.id.clone();
-        b.set_tooltip_text(Some(&format!("查看 {}", g.title)));
+        b.set_tooltip_text(Some(&format!("查看 {}", g.display_title())));
         b.connect_clicked(move |_| {
             ui.active.replace(id.clone());
             ui.sc.vadjustment().set_value(0.);
@@ -894,7 +974,7 @@ impl Ui {
         let detail = Button::new();
         detail.add_css_class("cardbtn");
         let text = v(3);
-        text.append(&one(&g.title, "h3"));
+        text.append(&game_heading(g, "h3"));
         let l = one(g.runner.name(), "small");
         l.add_css_class(g.runner.slug());
         text.append(&l);
@@ -928,7 +1008,7 @@ impl Ui {
         box_.append(&b);
         let details = v(4);
         details.set_valign(Align::Center);
-        details.append(&one(&g.title, "h3"));
+        details.append(&game_heading(g, "h3"));
         let detail = if g.last_play > 0 {
             format!(
                 "{}   ·   {}   ·   上次 {}",

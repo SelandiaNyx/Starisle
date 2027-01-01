@@ -125,6 +125,65 @@ impl Resources {
         }
         out
     }
+    pub fn product_release(&self) -> Option<(String, &'static str)> {
+        let (_, d) = self.items(16).into_iter().next()?;
+        if d.len() > 1024 * 1024 {
+            return None;
+        }
+        let text = String::from_utf16_lossy(
+            &d.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect::<Vec<_>>(),
+        );
+        let lower = text.to_ascii_lowercase();
+        if [
+            "nw.js",
+            "nwjs.exe",
+            "electron.exe",
+            "unity player",
+            "unity technologies",
+            "ruby game scripting system",
+            "rgss player",
+            "rpg maker",
+            "wolf rpg editor",
+            "kirikiri",
+            "吉里吉里",
+            "adobe flash",
+            "game maker runner",
+            "steam client",
+            "nw.exe",
+            "unreal engine",
+            "godot engine",
+            "ren'py",
+        ]
+        .iter()
+        .any(|k| lower.contains(k))
+        {
+            return None;
+        }
+        for key in ["ProductVersion", "FileVersion"] {
+            if let Some((_, value)) = text.split_once(key) {
+                let v = value.trim_start_matches('\0').split('\0').next()?.trim();
+                if !v.is_empty() && v != "0.0.0.0" && v.len() <= 64 {
+                    return Some((v.into(), key));
+                }
+            }
+        }
+        let i = d.windows(4).position(|w| w == [0xbd, 0x04, 0xef, 0xfe])?;
+        for (key, offset) in [("ProductVersion", 16), ("FileVersion", 8)] {
+            let (a, b) = (val(d, i + offset)?, val(d, i + offset + 4)?);
+            if a != 0 || b != 0 {
+                let mut s = format!("{}.{}.{}", a >> 16, a & 65535, b >> 16);
+                if b & 65535 != 0 {
+                    s.push_str(&format!(".{}", b & 65535))
+                }
+                return Some((s, key));
+            }
+        }
+        None
+    }
     pub fn version(&self) -> Option<String> {
         let (_, d) = self.items(16).into_iter().next()?;
         let words = d

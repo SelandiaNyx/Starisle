@@ -177,7 +177,9 @@ fn make(p: &Path, r: Runner, engine: String) -> Game {
         .map(name)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| stem(p));
-    Game::create(p.to_owned(), title, engine, r)
+    let mut g = Game::create(p.to_owned(), title, engine, r);
+    g.detect_version();
+    g
 }
 fn is_pack(path: &Path) -> bool {
     matches!(ext(path).as_str(), "zip" | "7z" | "rar")
@@ -371,6 +373,7 @@ pub fn scan(
                 }
                 g.exe = stage.path.join(rel);
                 g.engine = engine(&g.exe);
+                g.detect_version();
             }
             pending.stage = Some(stage);
             pending.add(p, choices);
@@ -451,6 +454,7 @@ pub fn expand(items: Vec<Game>, base: &Path) -> Expanded {
         }
         g.exe = stage.path.join(rel);
         g.engine = engine(&g.exe);
+        g.detect_version();
         result.games.push(g);
         result.stages.push(stage);
     }

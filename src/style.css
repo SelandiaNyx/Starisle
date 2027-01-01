@@ -82,3 +82,5 @@ dropdown popover listview{background:#182330;color:#e6eefb;}
 dropdown popover listview row{padding:7px 8px;border-radius:6px;}
 dropdown popover listview row:hover{background:#24384a;color:white;}
 dropdown popover listview row:selected{background:#1d4142;color:#76f0d1;}
+.release-large{color:#93f6da;background:rgba(19,67,64,.88);font-size:15px;font-weight:700;border-radius:8px;padding:4px 9px;}
+.release-number{color:#85dec9;font-size:12px;font-weight:600;}

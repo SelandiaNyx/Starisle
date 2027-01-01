@@ -152,7 +152,7 @@ impl Ui {
         let mut shown = 0;
         for r in all {
             let g = &r.game;
-            if !format!("{} {}", g.title, g.engine)
+            if !format!("{} {}", g.display_title(), g.engine)
                 .to_lowercase()
                 .contains(query)
             {
@@ -172,7 +172,7 @@ impl Ui {
             }
             line.append(&check);
             let title = v(4);
-            let label = one(&g.title, "h2");
+            let label = one(&g.display_title(), "h2");
             label.set_tooltip_text(Some(&g.exe.to_string_lossy()));
             title.append(&label);
             match &r.plan {
@@ -337,7 +337,7 @@ impl Ui {
         for r in &items {
             let row = h(8);
             let plan = r.plan.as_ref().unwrap();
-            row.append(&one(&r.game.title, "h3"));
+            row.append(&one(&r.game.display_title(), "h3"));
             row.append(&txt(
                 &format!("{} 个   ·   {}", plan.files.len(), size(plan.size())),
                 "muted",

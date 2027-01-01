@@ -48,6 +48,30 @@ fn option_box(old: &Game, new: &Game, root: &Path, body: &Row) -> Options {
         ),
         "kicker",
     ));
+    body.append(&wrapped(
+        &format!(
+            "版本来源    {}    →    {}",
+            old_id.source(),
+            new_id.source()
+        ),
+        "small",
+    ));
+    for (label, g) in [("旧版", old), ("新版", new)] {
+        if let Some(v) = &g.game_version {
+            if let Some(tag) = crate::game_version::title_parts(&g.title)
+                .1
+                .filter(|t| !t.eq_ignore_ascii_case(&v.value))
+            {
+                body.append(&wrapped(
+                    &format!(
+                        "{label}名称标注 V{tag}，文件标注 V{}。请核对后再更新。",
+                        v.value
+                    ),
+                    "status",
+                ));
+            }
+        }
+    }
     let path = wrapped(
         &format!(
             "旧版    {}\n新版    {}",
@@ -222,19 +246,23 @@ impl Ui {
         for (i, found) in review {
             let g = items[i].clone();
             body.append(&sep());
-            body.append(&one(&g.title, "h2"));
+            body.append(&game_heading(&g, "h2"));
             let mut labels = vec!["作为新游戏添加".to_string()];
             for (j, old) in games.iter().enumerate() {
-                let short = old.title.chars().take(30).collect::<String>();
+                let mut short = old.display_title().chars().take(32).collect::<String>();
+                if old.game_version.is_none()
+                    && crate::game_version::title_parts(&old.title).1.is_none()
+                {
+                    short.push_str(&format!("   ·   {}", identities[j].label()))
+                }
                 labels.push(format!(
-                    "{}    {}    ·    {}    #{}",
+                    "{}    {}    #{}",
                     if found.contains(&j) {
                         "可能匹配"
                     } else {
                         "更新"
                     },
                     short,
-                    identities[j].label(),
                     j + 1
                 ));
             }

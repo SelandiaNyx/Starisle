@@ -58,6 +58,8 @@ impl Runner {
 pub struct Game {
     pub id: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_version: Option<crate::game_version::Version>,
     pub exe: PathBuf,
     pub engine: String,
     pub runner: Runner,

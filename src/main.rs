@@ -1,6 +1,7 @@
 mod archive;
 mod catalog;
 mod display;
+mod game_version;
 mod icons;
 mod import;
 mod launch;

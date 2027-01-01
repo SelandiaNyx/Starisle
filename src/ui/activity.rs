@@ -97,7 +97,7 @@ impl Ui {
         for (index, prev) in g.previous.iter().enumerate() {
             let line = h(10);
             let label = v(5);
-            label.append(&one(&prev.title, "h3"));
+            label.append(&game_heading(prev, "h3"));
             let path = one(&prev.exe.display().to_string(), "small");
             path.set_tooltip_text(Some(&prev.exe.display().to_string()));
             label.append(&path);
@@ -106,7 +106,7 @@ impl Ui {
             pick.set_sensitive(!self.running.borrow().contains(&g.id));
             let ui = self.clone();
             let id = g.id.clone();
-            let title = prev.title.clone();
+            let title = prev.display_title();
             pick.connect_clicked(move|b|{
                 let editor=parent(b);
                 let (w,body,foot,error)=window(&editor,"切换游戏版本",475);

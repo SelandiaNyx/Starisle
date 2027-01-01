@@ -116,7 +116,10 @@ impl Ui {
         let scan = btn("", "重新扫描", "primary", 2);
         scan.set_sensitive(!self.indexing.get() && !db.games.is_empty());
         let ui = self.clone();
-        scan.connect_clicked(move |_| ui.extract_games(true));
+        scan.connect_clicked(move |_| {
+            ui.refresh_versions();
+            ui.extract_games(true)
+        });
         head.append(&scan);
         self.body.append(&head);
         let catalog = catalog::list(&self.root);
@@ -198,7 +201,7 @@ impl Ui {
                 source
                     .iter()
                     .chain(users.iter())
-                    .map(|g| g.title.as_str())
+                    .map(|g| g.display_title())
                     .collect::<Vec<_>>()
                     .join(" ")
             )
@@ -281,7 +284,7 @@ impl Ui {
                 if !names.insert(&g.id) {
                     continue;
                 }
-                let name = btn("tune", &g.title, "", 0);
+                let name = btn("tune", &g.display_title(), "", 0);
                 let ui = self.clone();
                 let game = (*g).clone();
                 name.set_halign(Align::Start);

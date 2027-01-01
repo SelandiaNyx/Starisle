@@ -38,38 +38,13 @@ fn internal_title(g: &Game) -> Option<String> {
     let text = read_metadata(d, &PathBuf::from(format!("{base}_Data/app.info")))?;
     Some(text.lines().nth(1)?.trim().to_owned())
 }
-fn split_title(title: &str) -> (String, Vec<u32>) {
-    let lower = title.to_lowercase();
-    let b = lower.as_bytes();
-    let mut stop = b.len();
-    let mut version = vec![];
-    for (i, c) in lower.char_indices() {
-        if !c.is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_digit()) {
-            continue;
-        }
-        let token = lower[i..]
-            .split(|c: char| !c.is_ascii_digit() && c != '.')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.');
-        let before = lower[..i].trim_end();
-        let marker = ["version", "ver.", "ver", "版本", "v"]
-            .iter()
-            .find_map(|m| before.strip_suffix(m));
-        if !token.contains('.') && marker.is_none() {
-            continue;
-        }
-        if let Ok(parts) = token
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<Vec<u32>, _>>()
-        {
-            version = parts;
-            stop = marker.unwrap_or(before).len();
-            break;
-        }
-    }
-    let mut base = lower[..stop].trim_end_matches(|c: char| !c.is_alphanumeric());
+fn split_title(title: &str) -> (String, Option<String>) {
+    let (base, number) = crate::game_version::title_parts(title);
+    let mut key = base
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect::<String>();
     for label in [
         "测试版",
         "正式版",
@@ -82,15 +57,12 @@ fn split_title(title: &str) -> (String, Vec<u32>) {
         "正式",
         "测试",
     ] {
-        if let Some(s) = base.strip_suffix(label) {
-            base = s;
+        if let Some(s) = key.strip_suffix(label) {
+            key = s.to_string();
             break;
         }
     }
-    (
-        base.chars().filter(|c| c.is_alphanumeric()).collect(),
-        version,
-    )
+    (key, number)
 }
 fn useful(s: &str) -> bool {
     !matches!(
@@ -120,12 +92,14 @@ fn useful(s: &str) -> bool {
 pub struct Identity {
     names: Vec<String>,
     exe: String,
-    version: Vec<u32>,
+    version: Option<String>,
+    source: Option<String>,
 }
 impl Identity {
     pub fn read(g: &Game) -> Self {
         let mut names = vec![];
-        let mut version = vec![];
+        let mut version = g.game_version.as_ref().map(|v| v.value.clone());
+        let source = g.game_version.as_ref().map(|v| v.source.clone());
         let origin = g.origin.as_ref().and_then(|(p, _)| p.file_stem()?.to_str());
         let folder = dir(g)
             .file_name()
@@ -144,18 +118,19 @@ impl Identity {
             if useful(&k) && !names.contains(&k) {
                 names.push(k)
             }
-            if version.is_empty() {
+            if version.is_none() {
                 version = v
             }
         }
         let (exe, v) = split_title(g.exe.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
-        if version.is_empty() {
+        if version.is_none() {
             version = v
         }
         Self {
             names,
             exe,
             version,
+            source,
         }
     }
     pub fn matches(&self, other: &Self) -> bool {
@@ -163,26 +138,29 @@ impl Identity {
             || (useful(&self.exe) && self.exe == other.exe)
     }
     pub fn label(&self) -> String {
-        if self.version.is_empty() {
-            "版本未知".into()
+        self.version
+            .as_ref()
+            .map(|v| format!("V{v}"))
+            .unwrap_or_else(|| "版本未知".into())
+    }
+    pub fn source(&self) -> &str {
+        self.source.as_deref().unwrap_or(if self.version.is_some() {
+            "名称推测"
         } else {
-            format!(
-                "v{}",
-                self.version
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(".")
-            )
-        }
+            "无可用版本信息"
+        })
     }
     pub fn warning(&self, old: &Self) -> &'static str {
-        if self.version.is_empty() || old.version.is_empty() {
-            "未能比较版本，请核对来源。"
-        } else if self.version <= old.version {
+        use crate::game_version::numeric_parts;
+        let (Some(a), Some(b)) = (&self.version, &old.version) else {
+            return "未能比较版本，请核对来源。";
+        };
+        if numeric_parts(a) <= numeric_parts(b) {
             "所选版本可能相同或更早，请确认是否继续。"
+        } else if self.source.is_none() || old.source.is_none() {
+            "含推测版本，请核对游戏和目录。"
         } else {
-            "版本号来自名称，请核对游戏和目录。"
+            "所选文件的版本较新。"
         }
     }
 }

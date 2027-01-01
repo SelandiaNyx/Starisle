@@ -333,6 +333,11 @@ impl Ui {
         let ui = self.clone();
         glib::timeout_add_local(Duration::from_millis(85), move || {
             let _hold = &hold;
+            // A file-open at startup can finish before the old library has
+            // its file versions. Compare once both sides are available.
+            if ui.refreshing_versions.get() && progress.is_visible() {
+                return glib::ControlFlow::Continue;
+            }
             let res = match rx.try_recv() {
                 Ok(r) => r,
                 Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
@@ -460,6 +465,28 @@ impl Ui {
             title.set_hexpand(true);
             title.set_tooltip_text(Some(&group.source.to_string_lossy()));
             name_row.append(&title);
+            let game_version = txt("", "release-number");
+            game_version.set_valign(Align::Center);
+            game_version.set_max_width_chars(16);
+            game_version.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            name_row.append(&game_version);
+            let set_version = move |g: Option<&Game>| {
+                if let Some(g) = g {
+                    if let Some(ref release) = g.game_version {
+                        let (_, mark) = crate::game_version::title_parts(&g.title);
+                        if mark.as_deref() == Some(&release.value) {
+                            game_version.set_visible(false);
+                            return;
+                        }
+                        let prefix = if mark.is_some() { "文件 V" } else { "V" };
+                        game_version.set_text(&format!("{prefix}{}", release.value));
+                        game_version.set_tooltip_text(Some(&g.version_note()));
+                        game_version.set_visible(true);
+                        return;
+                    }
+                }
+                game_version.set_visible(false)
+            };
             let kind = txt(
                 if group.packed() {
                     "压缩包"
@@ -522,6 +549,7 @@ impl Ui {
                         .checked_sub(1)
                         .and_then(|i| groups[index].choices.get(i as usize))
                     {
+                        set_version(Some(g));
                         hint.set_text(&g.engine);
                         hint.remove_css_class("status");
                         rs.set_selected(preferred(g.runner) as u32);
@@ -529,6 +557,7 @@ impl Ui {
                         rs.set_sensitive(true);
                         dd.set_tooltip_text(Some(&groups[index].label(g)));
                     } else {
+                        set_version(None);
                         hint.set_text("待选择");
                         hint.add_css_class("status");
                         let first = groups[index].choices[0].runner;
@@ -544,6 +573,7 @@ impl Ui {
                 col.append(&choice);
                 selector = Some(choice);
             } else {
+                set_version(Some(default));
                 let filename = group.label(default);
                 let path = one(&filename, "small");
                 path.set_tooltip_text(Some(&default.exe.to_string_lossy()));
@@ -860,6 +890,16 @@ impl Ui {
         let cfg = self.lib.borrow().config.clone();
         let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
         body.append(&row);
+        let note = wrapped(
+            &format!("游戏版本    {}", game.version_note()),
+            if game.game_version.is_some() {
+                "status"
+            } else {
+                "muted"
+            },
+        );
+        note.set_selectable(true);
+        body.append(&note);
         let (row, exe) = input(
             "启动文件",
             &game.exe.to_string_lossy(),
@@ -1063,6 +1103,7 @@ impl Ui {
             }
             if g.exe != game.exe {
                 if let Some(other) = import::candidate(&g.exe, true) {
+                    g.game_version = other.game_version;
                     g.engine = other.engine
                 }
                 g.origin = None;
@@ -1107,7 +1148,9 @@ impl Ui {
                         g.seconds = old.seconds;
                         g.last_play = old.last_play;
                         g.sessions = old.sessions;
+                        g.previous = std::mem::take(&mut old.previous);
                         if old.exe == g.exe {
+                            g.game_version = old.game_version.clone();
                             g.integration.detected = old.integration.detected.clone();
                             g.integration.scanned = old.integration.scanned;
                         }
