@@ -147,6 +147,10 @@ pub struct Config {
     pub check_launcher_updates: bool,
     pub last_update_check: u64,
     pub last_launcher_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_dedup: Option<crate::storage::dedup::Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_component_change: Option<i64>,
     pub roots: Vec<crate::storage::Root>,
     pub prefer_wine: bool,
     pub wine: String,

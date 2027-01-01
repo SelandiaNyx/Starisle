@@ -1,166 +1,191 @@
-//! Linux extent deduplication keeps independent inodes and private future writes.
+//! Verified same-filesystem sharing. A plan never authorizes writing file
+//! contents, replacing paths, deleting files or falling back to hard links.
 use super::*;
-use std::os::fd::AsRawFd;
+use blake2::{Blake2s256, Digest};
+use std::{
+    collections::HashMap,
+    os::unix::fs::FileExt,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+mod apply;
+mod layout;
+mod scan;
+pub use apply::{run, Outcome};
+use layout::Map;
+pub use scan::{analyze, imported};
+const MIN: u64 = 4096;
+const BLOCK: u64 = 1 << 20;
+const MAX_RANGE: u64 = 16 << 20;
+type Hash = [u8; 32];
+#[derive(Default)]
+pub struct Progress {
+    stop: AtomicBool,
+    text: Mutex<String>,
+}
+impl Progress {
+    pub fn message(&self) -> String {
+        self.text.lock().unwrap().clone()
+    }
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed)
+    }
+    fn show(&self, s: String) {
+        *self.text.lock().unwrap() = s
+    }
+    fn check(&self) -> Res<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err("已停止扫描，未改动文件。".into());
+        }
+        Ok(())
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    path: PathBuf,
+    game: String,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+}
+impl Entry {
+    fn new(path: &Path, game: &str, m: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_owned(),
+            game: game.into(),
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.len(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+        }
+    }
+    fn open(&self, write: bool) -> Res<File> {
+        if self.path.canonicalize().map_err(err)? != self.path {
+            return Err("文件位置已改变".into());
+        }
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(write)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path)
+            .map_err(err)?;
+        self.check(&f)?;
+        Ok(f)
+    }
+    fn check(&self, f: &File) -> Res<()> {
+        let m = f.metadata().map_err(err)?;
+        if !m.is_file()
+            || m.nlink() != 1
+            || m.dev() != self.dev
+            || m.ino() != self.ino
+            || m.len() != self.len
+            || (m.mtime(), m.mtime_nsec()) != self.mtime
+        {
+            return Err("文件已改变，请重新扫描。".into());
+        }
+        Ok(())
+    }
+    fn layout(&self) -> Res<Map> {
+        Map::read(&self.open(false)?, self.len)
+    }
+}
+#[derive(Clone)]
+pub struct Pair {
+    src: Arc<Entry>,
+    dst: Arc<Entry>,
+    first: u64,
+    second: u64,
+    pub len: u64,
+    pub block: bool,
+    proof: Vec<Hash>,
+}
+impl Pair {
+    pub fn paths(&self) -> (&Path, &Path) {
+        (&self.src.path, &self.dst.path)
+    }
+    pub fn offsets(&self) -> (u64, u64) {
+        (self.first, self.second)
+    }
+    pub fn game(&self) -> &str {
+        &self.dst.game
+    }
+}
 #[derive(Default, Clone)]
 pub struct Plan {
     roots: Vec<Root>,
     pub pairs: Vec<Pair>,
     pub cross: u64,
     pub skipped: usize,
-}
-#[derive(Clone)]
-pub struct Pair {
-    pub src: PathBuf,
-    pub dst: PathBuf,
-    pub blob: catalog::Blob,
+    pub shared: u64,
+    pub protected: u64,
+    pub deep: bool,
+    pub scanned: usize,
 }
 impl Plan {
-    pub fn bytes(&self) -> u64 {
-        self.pairs.iter().map(|p| p.blob.size).sum()
-    }
-}
-pub fn scan(db: &Library) -> Res<Plan> {
-    let mut sizes = BTreeMap::<u64, Vec<(u64, PathBuf)>>::new();
-    let mut seen = HashSet::new();
-    let mut plan = Plan {
-        roots: db.config.roots.clone(),
-        ..Default::default()
-    };
-    for g in &db.games {
-        let Some(d) = g.exe.parent() else { continue };
-        if db.config.check_game_disk(d).is_err()
-            || !d.is_absolute()
-            || d.canonicalize().ok().as_deref() != Some(d)
-            || d.parent().is_none()
-            || d == gtk::glib::home_dir()
-        {
-            plan.skipped += 1;
-            continue;
-        }
-        if walk(d, &mut |p, m| {
-            if m.is_file() && m.nlink() == 1 && m.len() >= 65536 && seen.insert(p.to_owned()) {
-                sizes
-                    .entry(m.len())
-                    .or_default()
-                    .push((m.dev(), p.to_owned()));
-            }
-            Ok(())
-        })
-        .is_err()
-        {
-            plan.skipped += 1
-        }
-    }
-    for group in sizes.values_mut().filter(|v| v.len() > 1) {
-        group.sort();
-        let mut first = BTreeMap::new();
-        let mut hashes = HashSet::new();
-        for (dev, path) in group.iter() {
-            let Ok(b) = catalog::pump(path, None) else {
-                plan.skipped += 1;
-                continue;
-            };
-            let key = (*dev, b.hash.clone());
-            if let Some(src) = first.get(&key) {
-                plan.pairs.push(Pair {
-                    src: PathBuf::clone(src),
-                    dst: path.clone(),
-                    blob: b,
-                });
-            } else {
-                if !hashes.insert(b.hash.clone()) {
-                    plan.cross += b.size
-                }
-                first.insert(key, path.clone());
-            }
-        }
-    }
-    plan.pairs.sort_by_key(|p| std::cmp::Reverse(p.blob.size));
-    Ok(plan)
-}
-// Linux UAPI linux/fs.h, file_dedupe_range with exactly one trailing destination.
-#[repr(C)]
-#[derive(Default)]
-struct Request {
-    offset: u64,
-    length: u64,
-    count: u16,
-    reserved: u16,
-    zero: u32,
-    fd: i64,
-    at: u64,
-    bytes: u64,
-    status: i32,
-    pad: u32,
-}
-fn apply(p: &Pair) -> Res<u64> {
-    let open = |path: &Path, write: bool| -> Res<File> {
-        if path.canonicalize().map_err(err)? != path {
-            return Err("文件位置已改变".into());
-        }
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .write(write)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(err)?;
-        let m = file.metadata().map_err(err)?;
-        if !m.is_file() || m.nlink() != 1 || m.len() != p.blob.size {
-            return Err("文件已改变".into());
-        }
-        catalog::check_blob(path, &p.blob)?;
-        Ok(file)
-    };
-    let src = open(&p.src, false)?;
-    let dst = open(&p.dst, true)?;
-    let mut offset = 0;
-    while offset < p.blob.size {
-        let mut req = Request {
-            offset,
-            length: (p.blob.size - offset).min(16 << 20),
-            count: 1,
-            fd: dst.as_raw_fd().into(),
-            at: offset,
-            ..Default::default()
-        };
-        // SAFETY: FIDEDUPERANGE encodes the 24-byte header. The kernel checks
-        // both live file descriptors and compares the bytes before sharing.
-        if unsafe { libc::ioctl(src.as_raw_fd(), 0xc0189436, &mut req) } < 0 {
-            return Err(err(std::io::Error::last_os_error()));
-        }
-        if req.status < 0 {
-            return Err(err(std::io::Error::from_raw_os_error(-req.status)));
-        }
-        if req.status != 0 || req.bytes == 0 || req.bytes > req.length {
-            return Err("内容变化或文件系统不支持该范围。".into());
-        }
-        offset += req.bytes;
-    }
-    Ok(offset)
-}
-pub fn execute(plan: &Plan) -> String {
-    let mut done = 0;
-    let mut bytes = 0;
-    let mut error = None;
-    for p in &plan.pairs {
-        let result = plan
+    pub fn validate_library(&self, db: &Library) -> Res<()> {
+        let roots: Vec<_> = db
+            .config
             .roots
             .iter()
-            .filter(|r| p.src.starts_with(&r.path) || p.dst.starts_with(&r.path))
-            .try_for_each(Root::check)
-            .and_then(|_| apply(p));
-        match result {
-            Ok(n) => {
-                done += 1;
-                bytes += n
-            }
-            Err(e) => error = Some(e),
+            .cloned()
+            .chain(db.config.game_dir.iter().cloned())
+            .collect();
+        if roots != self.roots {
+            return Err("存储位置已变化，请重新扫描".into());
         }
+        let dirs: HashMap<_, _> = db
+            .games
+            .iter()
+            .filter_map(|g| managed::bulk::folder(g).ok().map(|d| (&g.id, d)))
+            .collect();
+        let saves: Vec<_> = db
+            .games
+            .iter()
+            .filter_map(|g| g.save_dir.as_deref())
+            .collect();
+        for f in self.pairs.iter().flat_map(|p| [&p.src, &p.dst]) {
+            if !dirs.get(&f.game).is_some_and(|d| f.path.starts_with(d))
+                || saves.iter().any(|s| f.path.starts_with(s))
+            {
+                return Err("游戏或存档目录已变化，请重新扫描".into());
+            }
+        }
+        Ok(())
     }
-    format!(
-        "已处理 {done} 个文件，共 {:.1} MiB。跳过 {} 个。{}",
-        bytes as f64 / 1048576.,
-        plan.pairs.len() - done,
-        error.map_or(String::new(), |e| format!("部分文件无法共享，{e}"))
-    )
+    pub fn bytes(&self) -> u64 {
+        self.pairs.iter().map(|p| p.len).sum()
+    }
+    pub fn blocks(&self) -> u64 {
+        self.pairs.iter().filter(|p| p.block).map(|p| p.len).sum()
+    }
+    pub fn by_game(&self) -> BTreeMap<&str, u64> {
+        let mut m = BTreeMap::new();
+        for p in &self.pairs {
+            *m.entry(p.game()).or_default() += p.len
+        }
+        m
+    }
+}
+fn digest(f: &File, mut offset: u64, mut n: u64, buf: &mut [u8], progress: &Progress) -> Res<Hash> {
+    let mut h = Blake2s256::new();
+    while n > 0 {
+        progress.check()?;
+        let size = n.min(buf.len() as u64) as usize;
+        f.read_exact_at(&mut buf[..size], offset).map_err(err)?;
+        h.update(&buf[..size]);
+        n -= size as u64;
+        offset += size as u64;
+    }
+    Ok(h.finalize().into())
+}
+#[cfg(test)]
+pub fn scan(db: &Library) -> Res<Plan> {
+    analyze(db, false, &Progress::default())
+}
+#[cfg(test)]
+pub fn execute(plan: &Plan) -> String {
+    run(plan, &Progress::default()).message()
 }

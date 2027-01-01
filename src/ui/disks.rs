@@ -1,5 +1,6 @@
 use super::*;
 mod bulk;
+mod duplicates;
 use super::{
     dialogs::{buttons, complain, input, parent, window},
     insights::{bar, inner, metrics, panel},
@@ -7,6 +8,7 @@ use super::{
 };
 use crate::storage::{self, clean, dedup, moves, Info, Root, Usage};
 use std::collections::HashMap;
+use std::sync::Arc;
 use uuid::Uuid;
 const PAGE: usize = 10;
 pub(super) fn short_path(p: &Path) -> String {
@@ -22,12 +24,22 @@ pub(super) struct Hub {
     monitors: RefCell<Vec<gio::FileMonitor>>,
     refresh: Cell<bool>,
     usage: RefCell<Option<Usage>>,
-    duplicate: RefCell<Option<dedup::Plan>>,
+    duplicate: RefCell<Option<Arc<dedup::Plan>>>,
+    progress: RefCell<Option<Arc<dedup::Progress>>>,
+    pub(super) in_dedup: Cell<bool>,
     orphan: RefCell<Option<clean::Plan>>,
     msg: RefCell<String>,
     scanning: Cell<bool>,
 }
 impl Hub {
+    pub(super) fn scanning_dedup(&self) -> bool {
+        self.progress.borrow().is_some()
+    }
+    pub(super) fn invalidate_plan(&self) {
+        if self.duplicate.take().is_some() {
+            self.msg.take();
+        }
+    }
     pub(super) fn found(&self) -> usize {
         self.roots
             .borrow()
@@ -39,7 +51,7 @@ impl Hub {
 }
 enum Job {
     Measure,
-    Dups,
+    Dups(bool),
     Garbage,
     Dedup(dedup::Plan),
     Clean(clean::Plan),
@@ -50,6 +62,7 @@ enum ResultType {
     Dups(dedup::Plan),
     Clean(clean::Plan),
     Note(String),
+    Finished(dedup::Outcome),
     Moved(Box<moves::Moved>, bool),
 }
 impl Ui {
@@ -153,6 +166,11 @@ impl Ui {
             self.notify("请先关闭游戏并等待其他文件任务结束。");
             return;
         }
+        let progress = Arc::new(dedup::Progress::default());
+        if matches!(&job, Job::Dups(_) | Job::Dedup(_)) {
+            self.drives.progress.replace(Some(progress.clone()));
+            self.drives.duplicate.take();
+        }
         self.drives.scanning.set(true);
         self.storing.set(write);
         self.drives.msg.replace(
@@ -168,7 +186,7 @@ impl Ui {
         // whole page twice while GTK is still handling the same click.
         let ui = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(160), move || {
-            if ui.drives.scanning.get() && ui.tab.get() == PAGE {
+            if ui.drives.scanning.get() && matches!(ui.tab.get(), PAGE | 7) {
                 ui.render()
             }
         });
@@ -181,10 +199,13 @@ impl Ui {
             let result = gio::spawn_blocking(move || -> Res<ResultType> {
                 Ok(match job {
                     Job::Measure => ResultType::Usage(storage::measure(&root, &db)),
-                    Job::Dups => ResultType::Dups(dedup::scan(&db)?),
+                    Job::Dups(deep) => ResultType::Dups(dedup::analyze(&db, deep, &progress)?),
                     Job::Garbage => ResultType::Clean(clean::scan(&root, &db)?),
                     Job::Clean(plan) => ResultType::Note(clean::execute(&root, &db, &plan)?),
-                    Job::Dedup(plan) => ResultType::Note(dedup::execute(&plan)),
+                    Job::Dedup(plan) => {
+                        plan.validate_library(&db)?;
+                        ResultType::Finished(dedup::run(&plan, &progress))
+                    }
                     Job::Move(id, to, trash) => {
                         ResultType::Moved(Box::new(moves::prepare(&root, &db, &id, &to)?), trash)
                     }
@@ -199,14 +220,21 @@ impl Ui {
                     "空间统计已更新。".into()
                 }
                 Ok(ResultType::Dups(v)) => {
-                    ui.drives.duplicate.replace(Some(v));
-                    "重复文件扫描完成。".into()
+                    ui.drives.duplicate.replace(Some(Arc::new(v)));
+                    "扫描完成。勾选想处理的目标游戏，其他游戏只作为读取来源。".into()
                 }
                 Ok(ResultType::Clean(v)) => {
                     ui.drives.orphan.replace(Some(v));
                     "已核对当前游戏、历史版本和共享清单。".into()
                 }
                 Ok(ResultType::Note(s)) => s,
+                Ok(ResultType::Finished(result)) => {
+                    let mut msg = result.message();
+                    if !ui.update(|db| db.config.last_dedup = Some(result)) {
+                        msg.push_str("未能保存本次统计。");
+                    }
+                    msg
+                }
                 Ok(ResultType::Moved(m, trash)) => {
                     let mut game = m.game.clone();
                     let valid = ui.lib.borrow().games.iter().any(|g| {
@@ -235,6 +263,7 @@ impl Ui {
                     }
                 }
             };
+            ui.drives.progress.take();
             ui.drives.scanning.set(false);
             ui.storing.set(false);
             if write {
@@ -246,7 +275,10 @@ impl Ui {
             }
             ui.drives.msg.replace(msg.clone());
             ui.render();
-            if ui.tab.get() != PAGE {
+            if ui.tab.get() == 7 && !ui.drives.in_dedup.get() && write {
+                ui.start_check();
+            }
+            if ui.tab.get() != PAGE && (ui.tab.get() != 7 || !ui.drives.in_dedup.get()) {
                 ui.notify(&msg)
             }
         });
@@ -320,7 +352,8 @@ impl Ui {
         });
         w.present()
     }
-    fn confirm_cleanup(self: &App, remove: bool) {
+    fn confirm_cleanup(self: &App, task: Job) {
+        let remove = matches!(task, Job::Clean(_));
         let (w, body, foot, _) = window(
             &self.win,
             if remove {
@@ -328,29 +361,33 @@ impl Ui {
             } else {
                 "确认文件去重"
             },
-            540,
+            555,
         );
-        let job = if remove {
-            let Some(p) = self.drives.orphan.borrow().clone() else {
-                return;
-            };
-            body.append(&wrapped(
+        match &task {
+            Job::Clean(p) => body.append(&wrapped(
                 &format!(
-                    "将永久删除 {} 个无引用清单及 {} 个仓库对象，共 {}。执行前会重新检查。",
+                    "将永久删除 {} 个无引用清单和 {} 个仓库对象，共 {}。执行前会重新检查。",
                     p.manifests,
                     p.files.len() - p.manifests,
                     size(p.bytes)
                 ),
                 "sub",
-            ));
-            Job::Clean(p)
-        } else {
-            let Some(p) = self.drives.duplicate.borrow().clone() else {
-                return;
-            };
-            body.append(&wrapped(&format!("将核对 {} 对同盘文件，重复内容共 {}。文件保留原路径和独立写入能力。不支持共享数据块的文件会跳过。",p.pairs.len(),size(p.bytes())),"sub"));
-            Job::Dedup(p)
-        };
+            )),
+            Job::Dedup(p) => {
+                body.append(&wrapped(
+                    &format!(
+                        "将处理 {} 款目标游戏的 {} 个区段。整文件 {}，相同数据块 {}。",
+                        p.by_game().len(),
+                        p.pairs.len(),
+                        size(p.bytes() - p.blocks()),
+                        size(p.blocks())
+                    ),
+                    "h3",
+                ));
+                body.append(&wrapped("请关闭游戏和更新程序。只在同一文件系统内共享相同内容，保留文件路径和独立写入能力。不会删除原件。实际可用空间变化受压缩、快照和其他读写影响。","muted"));
+            }
+            _ => return,
+        }
         let go = buttons(
             &foot,
             if remove {
@@ -363,7 +400,7 @@ impl Ui {
             go.remove_css_class("primary");
             go.add_css_class("danger")
         }
-        let task = RefCell::new(Some(job));
+        let task = RefCell::new(Some(task));
         let ui = self.clone();
         go.connect_clicked(move |b| {
             if let Some(job) = task.take() {
@@ -410,10 +447,12 @@ impl Ui {
         go.connect_clicked(move |_| match tab {
             0 => ui.add_root(),
             1 => ui.storage_job(Job::Measure),
-            2 => ui.storage_job(Job::Dups),
+            2 => ui.storage_job(Job::Dups(false)),
             _ => ui.storage_job(Job::Garbage),
         });
-        header.append(&go);
+        if tab != 2 {
+            header.append(&go);
+        }
         header.set_margin_bottom(16);
         self.body.append(&header);
         let tabs = h(8);
@@ -450,8 +489,12 @@ impl Ui {
         if tab == 0 {
             self.root_cards(db)
         }
-        if tab >= 2 {
-            self.cleanup_page(tab);
+        if tab == 2 {
+            self.duplicates_page(db, q);
+            return;
+        }
+        if tab == 3 {
+            self.cleanup_page();
             return;
         }
         let data = self.drives.usage.borrow();
@@ -664,74 +707,35 @@ impl Ui {
             self.body.append(&card)
         }
     }
-    fn cleanup_page(self: &App, tab: usize) {
-        let remove = tab == 3;
-        let hint = if remove {
-            "按当前游戏、历史版本和共享清单核对组件引用。只清理未引用的清单和对象。游戏文件、运行器和存档不参与。"
-        } else {
-            "扫描已入库游戏中至少 64 KiB 的相同文件。只在支持写时复制的同一文件系统上共享数据块。重复量包含已共享数据，实际释放量以硬盘为准。"
-        };
-        let label = wrapped(hint, "muted");
-        label.set_margin_bottom(15);
-        self.body.append(&label);
-        let count;
-        let mut lines = vec![];
-        if remove {
-            let plan = self.drives.orphan.borrow();
-            let Some(p) = plan.as_ref() else { return };
-            count = p.files.len();
-            self.body.append(&metrics([
-                ("无引用清单", p.manifests.to_string()),
-                ("无引用对象", (count - p.manifests).to_string()),
-                ("预计可清理", size(p.bytes)),
-            ]));
-            for (path, _) in p.files.iter().take(self.limit.get()) {
-                lines.push(path.display().to_string())
-            }
-        } else {
-            let plan = self.drives.duplicate.borrow();
-            let Some(p) = plan.as_ref() else { return };
-            count = p.pairs.len();
-            self.body.append(&metrics([
-                ("可尝试共享", size(p.bytes())),
-                ("跨盘重复", size(p.cross)),
-                ("读取跳过", p.skipped.to_string()),
-            ]));
-            for pair in p.pairs.iter().take(self.limit.get()) {
-                lines.push(format!(
-                    "{}    ·    {}\n{}",
-                    size(pair.blob.size),
-                    short_path(&pair.src),
-                    short_path(&pair.dst)
-                ))
-            }
-        }
-        let head = h(10);
-        head.append(&txt(&format!("待处理   ·   {count}"), "h2"));
-        head.append(&space());
-        let b = btn(
-            "",
-            if remove {
-                "清理仓库…"
-            } else {
-                "共享重复数据…"
-            },
-            if remove { "danger" } else { "chosen" },
-            0,
-        );
-        b.set_sensitive(count > 0 && !self.drives.scanning.get());
+    fn cleanup_page(self: &App) {
+        self.body.append(&wrapped(
+            "只清理未引用的清单和对象。游戏、运行器和存档不参与。",
+            "muted",
+        ));
+        let plan = self.drives.orphan.borrow();
+        let Some(p) = plan.as_ref() else { return };
+        let count = p.files.len();
+        self.body.append(&metrics([
+            ("无引用清单", p.manifests.to_string()),
+            ("无引用对象", (count - p.manifests).to_string()),
+            ("预计可清理", size(p.bytes)),
+        ]));
+        let button = btn("", "清理仓库…", "danger", 0);
+        button.set_sensitive(count > 0 && !self.drives.scanning.get());
         let ui = self.clone();
-        b.connect_clicked(move |_| ui.confirm_cleanup(remove));
-        head.append(&b);
-        head.set_margin_bottom(10);
-        self.body.append(&head);
-        for s in lines {
-            let p = panel();
-            let label = wrapped(&s, "small");
+        button.connect_clicked(move |_| {
+            if let Some(p) = ui.drives.orphan.borrow().clone() {
+                ui.confirm_cleanup(Job::Clean(p))
+            }
+        });
+        self.body.append(&button);
+        for (path, _) in p.files.iter().take(self.limit.get()) {
+            let card = panel();
+            let label = wrapped(&path.display().to_string(), "small");
             label.set_selectable(true);
             margins(&label, 14, 10);
-            p.append(&label);
-            self.body.append(&p)
+            card.append(&label);
+            self.body.append(&card)
         }
         self.more(count)
     }

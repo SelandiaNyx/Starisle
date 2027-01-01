@@ -1,3 +1,4 @@
+mod automatic;
 mod encrypted;
 mod inner;
 mod nested;
@@ -619,6 +620,50 @@ fn readonly_report() {
     let root = PathBuf::from(std::env::var_os("STARISLE_READONLY_REPORT").unwrap());
     let db: Library =
         serde_json::from_slice(&fs::read(root.join("library.json")).unwrap()).unwrap();
+    if std::env::var_os("STARISLE_CHECK_SHARING").is_some() {
+        let mut counts = std::collections::BTreeMap::new();
+        for g in db
+            .games
+            .iter()
+            .filter(|g| g.integration.detected.is_empty())
+        {
+            *counts
+                .entry(import::engines::location(&g.exe).0)
+                .or_insert(0) += 1;
+        }
+        println!("engine counts {counts:?}");
+        let usage = crate::storage::ComponentSpace::read(&root, &db);
+        println!("storage totals {:?} {:?}", usage.games, usage.store);
+        if std::env::var_os("STARISLE_ENGINES_ONLY").is_some() {
+            return;
+        }
+        if let Ok(engine) = std::env::var("STARISLE_DEEP_READONLY") {
+            let mut filtered = db.clone();
+            filtered
+                .games
+                .retain(|g| import::engines::location(&g.exe).0 == engine);
+            let plan =
+                crate::storage::dedup::analyze(&filtered, true, &Default::default()).unwrap();
+            println!(
+                "deep {} games, {} whole, {} partial, {} shared, {} skipped",
+                filtered.games.len(),
+                plan.bytes() - plan.blocks(),
+                plan.blocks(),
+                plan.shared,
+                plan.skipped
+            );
+            return;
+        }
+        let plan = crate::storage::dedup::scan(&db).unwrap();
+        println!(
+            "full matches {} games, {} pairs, {} bytes, {} shared, {} skipped",
+            plan.by_game().len(),
+            plan.pairs.len(),
+            plan.bytes(),
+            plan.shared,
+            plan.skipped
+        );
+    }
     let report = sharing::scan(&root, &db.games);
     for row in report {
         let p = row.plan.unwrap();
@@ -784,6 +829,7 @@ fn upgrade_copies_only_chosen_files_and_always_keeps_stats() {
     assert_eq!(files.iter().filter(|f| f.config).count(), 1);
     let mut m = Migration::default();
     let choices = Choices {
+        keep_title: false,
         launcher: true,
         prefix: true,
         local: files
@@ -1122,3 +1168,4 @@ fn bulk_preview_sizes_shared_files_without_restoring_until_confirmed() {
     assert_eq!(fs::read(src.join(path)).unwrap(), data);
     assert_eq!(fs::read(dest.join("existing").join(path)).unwrap(), data);
 }
+mod engines;

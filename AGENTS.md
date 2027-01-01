@@ -40,6 +40,12 @@
 
 目录监控和文件任务入口位于 src/ui/disks.rs。复制、校验和切换见 src/storage/moves.rs 与 data.rs，通用去重和清理见 dedup.rs 与 clean.rs。诊断包导出代码在 src/diagnostics.rs。测试使用隔离的 STARISLE_HOME 和临时游戏总目录。需要验证写时复制时将 TMPDIR 指向支持去重的测试盘并设置 STARISLE_REQUIRE_COW=1。
 
+## 文件共享和去重
+
+导入共享仅由本次勾选授权。src/ui/updates.rs 先提交导入，再由 src/sharing/automatic.rs 登记组件并复核当前游戏。整文件去重只允许本次确认的游戏作为写入目标。更新名称的选择独立于启动设置和存档，见 src/upgrade.rs 的 Choices。隔离测试见 src/tests/automatic.rs。
+
+引擎探测见 src/import/engines.rs，组件白名单在 src/catalog.rs。通用扫描、文件布局和内核去重分别在 src/storage/dedup/scan.rs、layout.rs、apply.rs。通用去重保留原路径，不使用占位文件或硬链接。已共享区段、仓库净节省和磁盘实测差值的口径不同。验收时使用临时模拟文件验证重新扫描、单独写入和已变化文件的处理。不要对用户游戏执行测试性写入。
+
 ## 构建和验证
 
 ```bash

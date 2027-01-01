@@ -24,6 +24,10 @@ curl -fsSL https://raw.githubusercontent.com/SelandiaNyx/Starisle/main/install.s
 
 在 **启动器设置 → [默认游戏存放目录](GUIDE.md#游戏存放目录)** 选择常用硬盘。导入时可临时换位置，批量导入还能逐款指定。**指定目录后，入库成功会移动所选游戏文件夹或删除完整导入的原包。拆分合集只选部分时保留原包。** 已入库的游戏可在 **硬盘与空间 → 一键迁移游戏** 统一搬走。
 
+V1.8.0 支持在单款或批量导入时勾选 **[导入后自动共享文件](GUIDE.md#文件共享与一键恢复)**，默认关闭。回收组件后请通过星屿启动，可在「文件共享」恢复原件。数据块深度扫描需手动运行。
+
+更新游戏时可逐款选择 **保留旧版名称** 或 **使用新版名称**。版本号按新版文件识别。
+
 ![星屿游戏库，展示不同启动方式和游戏版本](preview.png)
 
-[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [V1.6.0 发布记录](https://github.com/SelandiaNyx/Starisle/releases/tag/v1.6.0)
+[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [最新正式版](https://github.com/SelandiaNyx/Starisle/releases/latest)

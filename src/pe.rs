@@ -77,7 +77,15 @@ impl Resources {
         for section in h.get(start..)?.as_chunks::<40>().0 {
             let addr = val(section, 12)?;
             let len = val(section, 16)?;
-            if rva >= addr && rva < addr + len {
+            // Embedded Godot .pck data can be much larger on disk than its
+            // virtual section. Raw padding must not shadow a later resource.
+            let virtual_len = val(section, 8)?;
+            let mapped = if virtual_len == 0 {
+                len
+            } else {
+                len.min(virtual_len)
+            };
+            if rva >= addr && rva - addr < mapped && len <= 32 * 1024 * 1024 {
                 let delta = rva - addr;
                 return Some(Self {
                     rva,
@@ -183,6 +191,57 @@ impl Resources {
             }
         }
         None
+    }
+    // Some launchers ship a localized or non-standard VERSIONINFO tree.
+    // Restrict the fallback to bounded resource data, never the overlay.
+    pub(crate) fn product_strings(&self) -> String {
+        let mut words = Vec::new();
+        for (_, entry) in self.items(16) {
+            words.extend(
+                entry
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .take(32768)
+                    .map(|b| u16::from_le_bytes(*b)),
+            );
+            if words.len() >= 32768 {
+                break;
+            }
+        }
+        let mut product = String::from_utf16_lossy(&words);
+        for part in [
+            &self.buf[..self.buf.len().min(4096)],
+            &self.buf[self.buf.len().saturating_sub(65536)..],
+        ] {
+            let letters: Vec<u8> = part
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| {
+                    if v[1] == 0 {
+                        v[0].to_ascii_lowercase()
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            for name in [
+                "godot engine",
+                "clickteam fusion",
+                "pixel game maker",
+                "wolf rpg editor",
+            ] {
+                if letters.windows(name.len()).any(|v| v == name.as_bytes())
+                    || part
+                        .windows(name.len())
+                        .any(|v| v.eq_ignore_ascii_case(name.as_bytes()))
+                {
+                    product.push_str(name)
+                }
+            }
+        }
+        product
     }
     pub fn version(&self) -> Option<String> {
         let (_, d) = self.items(16).into_iter().next()?;

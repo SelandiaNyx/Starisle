@@ -169,6 +169,51 @@ pub fn volume(p: &Path) -> Res<(u64, u64)> {
         v.f_bavail.saturating_mul(v.f_frsize),
     ))
 }
+// Observed change in free space, one reading per filesystem. This is
+// separate from the verified logical bytes, especially on compressed media.
+pub struct Meter(Option<BTreeMap<u64, (PathBuf, u64)>>);
+impl Meter {
+    fn settled_free(path: &Path) -> Option<u64> {
+        use std::os::fd::AsRawFd;
+        // Btrfs can defer releasing extents until the containing filesystem
+        // commits its transaction. Only sample when a write has been approved.
+        let fd = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        // SAFETY: the descriptor is live through syncfs, which takes no pointer.
+        if unsafe { libc::syncfs(fd.as_raw_fd()) } != 0 {
+            return None;
+        }
+        Some(volume(path).ok()?.1)
+    }
+    pub fn start<'a>(paths: impl Iterator<Item = &'a Path>) -> Self {
+        let mut disks = BTreeMap::new();
+        for path in paths {
+            let Some(dev) = path.metadata().ok().map(|m| m.dev()) else {
+                return Self(None);
+            };
+            if let std::collections::btree_map::Entry::Vacant(slot) = disks.entry(dev) {
+                let Some(free) = Self::settled_free(path) else {
+                    return Self(None);
+                };
+                slot.insert((path.to_owned(), free));
+            }
+        }
+        Self((!disks.is_empty()).then_some(disks))
+    }
+    pub fn change(self) -> Option<i64> {
+        let mut delta = 0i128;
+        for (dev, (path, free)) in self.0? {
+            if path.metadata().ok()?.dev() != dev {
+                return None;
+            }
+            delta += Self::settled_free(&path)? as i128 - free as i128;
+        }
+        delta.try_into().ok()
+    }
+}
 fn walk(dir: &Path, visit: &mut impl FnMut(&Path, &fs::Metadata) -> Res<()>) -> Res<()> {
     let dev = fs::symlink_metadata(dir).map_err(err)?.dev();
     let mut stack = vec![dir.to_owned()];
@@ -190,6 +235,54 @@ fn walk(dir: &Path, visit: &mut impl FnMut(&Path, &fs::Metadata) -> Res<()>) -> 
         }
     }
     Ok(())
+}
+#[derive(Default, Clone, Copy)]
+pub struct ComponentSpace {
+    pub store: Option<u64>,
+    pub games: Option<u64>,
+}
+impl ComponentSpace {
+    pub fn read(base: &Path, db: &Library) -> Self {
+        fn sum(dir: &Path) -> Option<u64> {
+            let mut n = 0u64;
+            walk(dir, &mut |_, m| {
+                if m.is_file() {
+                    n = n.saturating_add(m.len())
+                }
+                Ok(())
+            })
+            .ok()?;
+            Some(n)
+        }
+        let objects = catalog::root(base).join("objects");
+        let store = if matches!(objects.try_exists(), Ok(false)) {
+            Some(0)
+        } else {
+            sum(&objects)
+        };
+        let mut roots = HashSet::new();
+        let games = db.games.iter().try_fold(0u64, |total, g| {
+            let dir = managed::bulk::folder(g).ok()?;
+            if dir.parent().is_none()
+                || dir == gtk::glib::home_dir()
+                || dir.canonicalize().ok()? != dir
+            {
+                return None;
+            }
+            db.config.check_game_disk(dir).ok()?;
+            if !roots.insert(dir) {
+                return Some(total);
+            }
+            if roots.iter().any(|r| *r != dir && overlaps(r, dir)) {
+                return None;
+            }
+            total.checked_add(sum(dir)?)
+        });
+        Self { store, games }
+    }
+    pub fn net(&self, reclaimed: u64) -> Option<i64> {
+        (reclaimed as i128 - self.store? as i128).try_into().ok()
+    }
 }
 #[derive(Default, Clone)]
 pub struct Usage {

@@ -292,6 +292,7 @@ pub fn files(old: &Game, new: &Game) -> Res<Vec<LocalFile>> {
 }
 #[derive(Default, Clone)]
 pub struct Choices {
+    pub keep_title: bool,
     pub launcher: bool,
     pub prefix: bool,
     pub local: Vec<LocalFile>,
@@ -317,6 +318,11 @@ pub fn switch(current: &mut Game, index: usize) -> Res<()> {
     Ok(())
 }
 pub fn replace(root: &Path, mut old: Game, mut new: Game, choices: &Choices) -> Game {
+    // Change only the library title. The incoming version and its source
+    // metadata always belong to the new files.
+    if choices.keep_title {
+        new.title.clone_from(&old.title);
+    }
     let incoming = std::mem::take(&mut new.collections);
     carry_stats(&old, &mut new);
     for name in incoming {

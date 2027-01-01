@@ -1,5 +1,6 @@
 //! The per-game journal is published and synced before the first exchange.
 //! Original objects never become writable through the game's directory.
+pub mod automatic;
 use crate::{
     catalog::{self, Blob},
     model::*,

@@ -125,7 +125,7 @@ impl Ui {
                     let next=current.id.clone();
                     if ui.update(|db|{if let Some(g)=db.games.iter_mut().find(|g|g.id==id){*g=current}}){
                         parent(b).close();if let Some(w)=editor.upgrade(){w.close()}
-                        ui.active.replace(next);ui.reports.take();ui.tab.set(0);ui.search.set_text("");ui.reset();ui.extract_games(false);ui.notify("已切换版本")
+                        ui.active.replace(next);ui.reports.take();ui.drives.invalidate_plan();ui.tab.set(0);ui.search.set_text("");ui.reset();ui.extract_games(false);ui.notify("已切换版本")
                     }
                 });
                 w.present()

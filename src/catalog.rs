@@ -35,7 +35,8 @@ impl Manifest {
         }
     }
     pub fn compatible(&self, other: &Self) -> bool {
-        self.name == other.name
+        (self.name != "Electron" && !self.name.ends_with(" · 运行库") || self.files == other.files)
+            && self.name == other.name
             && self.platform == other.platform
             && self.arch == other.arch
             && self.files.keys().eq(other.files.keys())
@@ -324,14 +325,38 @@ fn read_icon(base: &Path, g: &Game, d: &Path) {
     }
     let _ = fs::remove_file(dst);
 }
+pub fn index(base: &Path, game: &mut Game) -> Res<()> {
+    let (kind, dir) = crate::import::engines::location(&game.exe);
+    if !kind.is_empty() || game.engine == "RPG Maker" {
+        game.engine = kind
+    }
+    let pins = extract_at(base, game, &dir)?;
+    game.integration.detected = pins;
+    game.integration.probe_revision = crate::import::engines::REVISION;
+    game.integration.scanned = true;
+    Ok(())
+}
+#[cfg(test)]
 pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
+    let (kind, dir) = crate::import::engines::location(&g.exe);
+    let mut game = g.clone();
+    if !kind.is_empty() {
+        game.engine = kind
+    }
+    extract_at(base, &game, &dir)
+}
+pub(crate) fn extract_at(base: &Path, g: &Game, d: &Path) -> Res<Vec<ComponentPin>> {
     if crate::sharing::managed(base, g) {
         return Ok(g.integration.detected.clone());
     }
     if !g.exe.is_file() {
         return Err("启动文件离线".into());
     }
-    let d = g.exe.parent().ok_or("无效程序路径")?;
+    let root_dir = g.exe.parent().ok_or("无效程序路径")?;
+    let prefix = d.strip_prefix(root_dir).map_err(err)?;
+    if prefix.components().count() > 1 || d.is_symlink() || d.canonicalize().map_err(err)? != d {
+        return Err("组件目录不可用或包含链接。".into());
+    }
     read_icon(base, g, d);
     let mut detected = vec![];
     let obj = root(base).join("objects");
@@ -349,11 +374,16 @@ pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
     let mut add = |name: &str, version: Option<String>, files: Vec<String>| -> Res<()> {
         let mut set = BTreeMap::new();
         for rel in files {
-            if !safe(d, Path::new(&rel)) {
+            let rel = prefix.join(rel);
+            if !safe(root_dir, &rel) {
                 continue;
             }
-            let path = d.join(&rel);
-            let slot = if path == g.exe { "@player".into() } else { rel };
+            let path = root_dir.join(&rel);
+            let slot = if path == g.exe {
+                "@player".into()
+            } else {
+                rel.to_str().ok_or("组件路径无法保存")?.to_owned()
+            };
             set.insert(slot, put(&obj, &path)?);
         }
         if set.is_empty() {
@@ -376,7 +406,18 @@ pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
         Ok(())
     };
     let stem = g.exe.file_stem().unwrap_or_default().to_string_lossy();
-    let data = d.join(format!("{stem}_Data"));
+    let mut data = d.join(format!("{stem}_Data"));
+    if !data.is_dir() && g.engine == "Unity" {
+        let mut dirs = fs::read_dir(d).map_err(err)?.flatten().filter(|e| {
+            e.file_type().is_ok_and(|t| t.is_dir())
+                && e.file_name().to_string_lossy().ends_with("_Data")
+        });
+        if let Some(entry) = dirs.next() {
+            if dirs.next().is_none() {
+                data = entry.path();
+            }
+        }
+    }
     if g.engine == "Unity"
         || d.join("UnityPlayer.dll").is_file()
         || d.join("UnityPlayer.so").is_file()
@@ -427,12 +468,41 @@ pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
             break;
         }
     }
-    if (g.engine.starts_with("RPG Maker") || d.join("package.json").exists())
+    if g.engine == "Electron" && safe(d, Path::new("resources/app.asar")) {
+        let mut libs = vec![];
+        collect(d, "locales", &[".pak"], &mut libs);
+        for file in [
+            "chrome_100_percent.pak",
+            "chrome_200_percent.pak",
+            "resources.pak",
+            "icudtl.dat",
+            "snapshot_blob.bin",
+            "v8_context_snapshot.bin",
+            "natives_blob.bin",
+            "ffmpeg.dll",
+            "libGLESv2.dll",
+            "libEGL.dll",
+            "d3dcompiler_47.dll",
+            "vk_swiftshader.dll",
+            "vulkan-1.dll",
+            "chrome_elf.dll",
+            "libffmpeg.so",
+            "libGLESv2.so",
+            "libEGL.so",
+        ] {
+            libs.push(file.to_owned());
+        }
+        // Custom Electron hosts usually expose the game's version. Only label
+        // the framework with a version from a runtime DLL.
+        let v = pever(&d.join("chrome_elf.dll"));
+        add("Electron", v, libs)?;
+    }
+    if (g.engine.starts_with("RPG Maker") || g.engine == "NW.js" || d.join("package.json").exists())
         && ["nw.pak", "nw.dll", "lib/libnw.so", "nw_100_percent.pak"]
             .iter()
             .any(|n| d.join(n).is_file())
     {
-        let version = nw_version(&g.exe, d);
+        let version = nw_version(if d == root_dir { &g.exe } else { d }, d);
         let mut libs: Vec<String> = [
             "nw.dll",
             "node.dll",
@@ -463,7 +533,8 @@ pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
         .collect();
         collect(d, "locales", &[".pak"], &mut libs);
         // A stand-alone NW host is part of the runtime. Don't ingest packed games.
-        if d.join("package.json").is_file()
+        if root_dir == d
+            && d.join("package.json").is_file()
             && version.is_some()
             && arch != "unknown"
             && !packed(&g.exe)
@@ -471,6 +542,42 @@ pub fn extract(base: &Path, g: &Game) -> Res<Vec<ComponentPin>> {
             libs.push(g.exe.file_name().unwrap().to_string_lossy().into_owned())
         }
         add("NW.js", version, libs)?;
+    }
+    if matches!(
+        g.engine.as_str(),
+        "WOLF RPG Editor"
+            | "GameMaker"
+            | "Pixel Game Maker"
+            | "Godot"
+            | "LiveMaker"
+            | "Clickteam Fusion"
+            | "Ren’Py"
+            | "KiriKiri"
+            | "NScripter"
+            | "Unreal Engine"
+    ) {
+        let names = [
+            "d3dx9_43.dll",
+            "d3dx9_42.dll",
+            "libvorbis.dll",
+            "libvorbisfile.dll",
+            "libogg.dll",
+            "SDL2.dll",
+            "SDL2_image.dll",
+            "SDL2_mixer.dll",
+            "OpenAL32.dll",
+            "vcruntime140.dll",
+            "msvcp140.dll",
+            "msvcr100.dll",
+            "msvcp100.dll",
+            "d3dcompiler_47.dll",
+            "libGLESv2.dll",
+            "libEGL.dll",
+            "fmod.dll",
+            "bass.dll",
+        ];
+        let libs = names.into_iter().map(String::from).collect();
+        add(&format!("{} · 运行库", g.engine), None, libs)?;
     }
     if d.join("Game.ini").exists() || g.engine.starts_with("RPG Maker") {
         let ini = String::from_utf8_lossy(&sample(&d.join("Game.ini"), 65536)).to_ascii_lowercase();

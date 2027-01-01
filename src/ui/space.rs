@@ -12,6 +12,17 @@ pub(super) fn size(bytes: u64) -> String {
         format!("{bytes} B")
     }
 }
+pub(super) fn change(n: Option<i64>) -> String {
+    match n {
+        None => "暂无读数".into(),
+        Some(0) => size(0),
+        Some(n) => format!(
+            "{}{}",
+            if n < 0 { "−" } else { "+" },
+            size(n.unsigned_abs())
+        ),
+    }
+}
 fn totals(items: &[Report]) -> (usize, u64) {
     items
         .iter()
@@ -20,10 +31,14 @@ fn totals(items: &[Report]) -> (usize, u64) {
 }
 impl Ui {
     pub(super) fn open_sharing(self: &App) {
+        let pending = self.drives.scanning_dedup();
+        self.drives.in_dedup.set(pending);
         self.tab.set(7);
         self.search.set_text("");
         self.reset();
-        self.start_check()
+        if !pending {
+            self.start_check()
+        }
     }
 
     pub(super) fn start_check(self: &App) {
@@ -32,25 +47,54 @@ impl Ui {
         }
         self.reports.replace(None);
         let base = self.root.clone();
-        let games = self.lib.borrow().games.clone();
+        let db = self.lib.borrow().clone();
         self.render();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let result = gio::spawn_blocking(move || sharing::scan(&base, &games)).await;
+            let result = gio::spawn_blocking(move || {
+                (
+                    sharing::scan(&base, &db.games),
+                    crate::storage::ComponentSpace::read(&base, &db),
+                )
+            })
+            .await;
             ui.checking.set(false);
             match result {
-                Ok(reports) => {
+                Ok((reports, totals)) => {
+                    ui.component_space.set(totals);
                     ui.reports.replace(Some(reports));
                 }
                 Err(_) => ui.notify("扫描中止，请重试"),
             }
-            ui.render();
+            if !ui.drives.in_dedup.get() && ui.tab.get() == 7 {
+                ui.render();
+            }
         });
     }
     pub(super) fn storage_page(self: &App, db: &Library, query: &str) {
         let head = h(10);
         head.append(&txt("文件共享", "h1"));
         head.append(&space());
+        let dup = self.drives.in_dedup.get();
+        for (go, title) in [(false, "引擎组件"), (true, "通用与数据块去重")] {
+            let b = btn("", title, if dup == go { "chosen" } else { "flat" }, 0);
+            let ui = self.clone();
+            b.connect_clicked(move |_| {
+                ui.drives.in_dedup.set(go);
+                ui.search.set_text("");
+                ui.reset();
+                if !go && ui.reports.borrow().is_none() {
+                    ui.start_check()
+                }
+            });
+            head.append(&b);
+        }
+        if dup {
+            head.set_margin_bottom(17);
+            self.body.append(&head);
+            self.duplicates_page(db, query);
+            return;
+        }
         let scan = btn("", "重新扫描", "", 0);
         let pending = self.checking.get() || self.storing.get() || self.indexing.get();
         scan.set_sensitive(!pending && !db.games.is_empty());
@@ -99,37 +143,60 @@ impl Ui {
                 }
             }
         }
-        let stats = h(12);
-        stats.set_homogeneous(true);
-        margins(&stats, 0, 17);
-        for (i, (label, number)) in [
-            ("预计可回收", size(bytes)),
-            ("一致文件", format!("{files} 个")),
-            ("可回收游戏", format!("{count} 款")),
-            ("已共享", size(shared)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let box_ = area(V, 0, "well");
-            let inner = v(5);
-            margins(&inner, 16, 12);
-            inner.append(&txt(label, "muted"));
-            let n = txt(&number, "h1");
-            if i == 0 {
-                n.add_css_class("linux")
-            }
-            inner.append(&n);
-            box_.append(&inner);
-            stats.append(&box_);
-        }
+        let usage = self.component_space.get();
+        let valid = all.iter().all(|r| !r.shared || r.plan.is_ok());
+        let net = usage.net(shared).filter(|_| valid);
+        let display = net
+            .map(|x| size(x.unsigned_abs()))
+            .unwrap_or_else(|| "暂不可用".into());
+        let stats = super::insights::metrics([
+            (
+                if net.is_some_and(|n| n < 0) {
+                    "仓库额外占用"
+                } else {
+                    "组件净节省"
+                },
+                display,
+            ),
+            ("已移除原件", size(shared)),
+            (
+                "仓库对象占用",
+                usage.store.map(size).unwrap_or_else(|| "未知".into()),
+            ),
+            ("可回收原件", size(bytes)),
+        ]);
+        stats.set_margin_top(16);
         self.body.append(&stats);
-        let info = wrapped(
-            "只统计原件与仓库副本校验一致的组件。按文件大小估算，压缩和快照会影响实际释放量。",
-            "muted",
-        );
-        info.set_max_width_chars(100);
-        self.body.append(&info);
+        let mut info = String::from("净节省按已移除原件减去全部仓库对象计算，含尚未回收的副本。");
+        if let (Some(before), Some(net)) = (
+            usage
+                .games
+                .and_then(|n| n.checked_add(shared))
+                .filter(|n| *n > 0),
+            net,
+        ) {
+            info.push_str(&format!(
+                "相对游戏原始大小 {}，{} {:.2}%。",
+                size(before),
+                if net < 0 { "额外占用" } else { "节省" },
+                net.unsigned_abs() as f64 * 100. / before as f64
+            ));
+        }
+        info.push_str(&format!("\n可回收 {count} 款游戏的 {files} 个文件。以上为逻辑大小，实际可用空间受压缩和快照影响。"));
+        if let Some(delta) = db.config.last_component_change {
+            info.push_str(&format!("上次操作可用空间变化 {}。", change(Some(delta))));
+        }
+        self.body.append(&wrapped(&info, "muted"));
+        if let Some(prev) = &db.config.last_dedup {
+            self.body.append(&wrapped(
+                &format!(
+                    "上次通用去重   ·   已验证共享 {}   ·   可用空间变化 {}",
+                    size(prev.verified),
+                    change(prev.change)
+                ),
+                "status",
+            ));
+        }
         let tools = h(10);
         margins(&tools, 0, 16);
         let all_button = Button::with_label("全选");
@@ -178,7 +245,13 @@ impl Ui {
             match &r.plan {
                 Ok(p) => {
                     let detail = if p.files.is_empty() && p.skipped == 0 {
-                        "暂无可共享组件".to_string()
+                        if !g.integration.scanned {
+                            "尚未完成组件识别".into()
+                        } else if g.engine.is_empty() {
+                            "未识别引擎，可使用通用与数据块去重".into()
+                        } else {
+                            format!("{}   ·   未找到独立运行库，可扫描重复文件", g.engine)
+                        }
                     } else {
                         let skipped = if p.skipped > 0 {
                             format!("   ·   跳过 {} 个", p.skipped)
@@ -355,13 +428,7 @@ impl Ui {
         w.present();
     }
     fn run_storage(self: &App, items: Vec<Report>, restore: bool) {
-        if self.storing.get()
-            || self.checking.get()
-            || self.indexing.get()
-            || self.busy.get()
-            || self.saves.busy()
-            || !self.running.borrow().is_empty()
-        {
+        if self.file_busy() {
             self.notify("请先关闭运行中的游戏，等待其他任务完成。");
             return;
         }
@@ -385,6 +452,8 @@ impl Ui {
         glib::spawn_future_local(async move {
             let _keep = hold;
             let result = gio::spawn_blocking(move || {
+                let meter =
+                    crate::storage::Meter::start(items.iter().filter_map(|r| r.game.exe.parent()));
                 let mut done = 0;
                 let mut errors = vec![];
                 for item in items {
@@ -406,13 +475,15 @@ impl Ui {
                         Err(e) => errors.push(format!("{} · {e}", game.title)),
                     }
                 }
-                (done, errors)
+                (done, errors, meter.change())
             })
             .await;
             ui.storing.set(false);
             ui.win.set_sensitive(true);
-            let (done, errors) =
-                result.unwrap_or_else(|_| (0, vec!["任务中断，请检查恢复清单。".into()]));
+            let (done, errors, delta) =
+                result.unwrap_or_else(|_| (0, vec!["任务中断，请检查恢复清单。".into()], None));
+            ui.update(|db| db.config.last_component_change = delta);
+            ui.drives.invalidate_plan();
             let msg = format!(
                 "{} {done} 款游戏",
                 if restore {

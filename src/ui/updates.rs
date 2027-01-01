@@ -18,6 +18,7 @@ struct Review {
 }
 #[derive(Default)]
 struct Options {
+    keep_title: gtk::CheckButton,
     launcher: gtk::CheckButton,
     prefix: gtk::CheckButton,
     files: Vec<(gtk::CheckButton, LocalFile)>,
@@ -25,6 +26,7 @@ struct Options {
 impl Options {
     fn read(&self) -> Choices {
         Choices {
+            keep_title: self.keep_title.is_active(),
             launcher: self.launcher.is_active(),
             prefix: self.prefix.is_active(),
             local: self
@@ -82,13 +84,36 @@ fn option_box(old: &Game, new: &Game, root: &Path, body: &Row) -> Options {
     );
     path.set_selectable(true);
     body.append(&path);
+    let mut opts = Options::default();
+    let incoming = gtk::CheckButton::new();
+    opts.keep_title.set_group(Some(&incoming));
+    incoming.set_active(true);
+    let names = area(V, 7, "panelrow");
+    names.append(&txt("更新后的游戏名称", "h3"));
+    for (choice, caption, title) in [
+        (&incoming, "使用新版名称", &new.title),
+        (&opts.keep_title, "保留旧版名称", &old.title),
+    ] {
+        let row = h(10);
+        row.append(&txt(caption, ""));
+        let text = one(title, "muted");
+        text.set_hexpand(true);
+        row.append(&text);
+        choice.set_child(Some(&row));
+        choice.set_tooltip_text(Some(title));
+        names.append(choice);
+    }
+    names.append(&wrapped(
+        "只影响游戏库名称，版本号从新版文件读取。",
+        "small",
+    ));
+    body.append(&names);
     let mode = gtk::DropDown::from_strings(&["全部保留", "选择性保留", "都不保留"]);
     let line = h(12);
     line.append(&txt("迁移到新版", "h3"));
     line.append(&space());
     line.append(&mode);
     body.append(&line);
-    let mut opts = Options::default();
     let controls = v(7);
     let mut toggles = vec![];
     opts.launcher
@@ -211,7 +236,13 @@ fn option_box(old: &Game, new: &Game, root: &Path, body: &Row) -> Options {
     opts
 }
 impl Ui {
-    pub(super) fn route(self: &App, items: Vec<Game>, mut stages: Vec<Staging>, mode: Mode) {
+    pub(super) fn route(
+        self: &App,
+        items: Vec<Game>,
+        mut stages: Vec<Staging>,
+        mode: Mode,
+        auto_share: bool,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -233,15 +264,16 @@ impl Ui {
         if review.is_empty() {
             drop(db);
             if mode == Mode::Single {
-                self.edit(items.into_iter().next().unwrap(), true, stages.pop())
+                self.edit_import(items.into_iter().next().unwrap(), stages.pop(), auto_share)
             } else {
-                self.apply_import(items, stages, vec![])
+                self.apply_import(items, stages, vec![], auto_share)
             }
             return;
         }
         let (w, body, foot, error) = window(&self.win, "确认游戏更新", 646);
         body.append(&wrapped(&format!("共 {} 款，{} 款需要核对。更新会替换库中条目，旧目录和共享清单保留，可在「记录与版本」切回。",items.len(),review.len()),"muted"));
         dialogs::import_notice(&body, &items);
+        let sharing = dialogs::sharing_choice(&body, auto_share);
         let games = Rc::new(db.games.clone());
         let mut reviews = vec![];
         for (i, found) in review {
@@ -328,15 +360,57 @@ impl Ui {
                 }
             }
             parent(b).close();
-            ui.apply_import(items.clone(), stages.take(), updates);
+            ui.apply_import(items.clone(), stages.take(), updates, sharing.is_active());
         });
         w.present()
+    }
+    async fn share_imports(
+        self: &App,
+        ids: HashSet<String>,
+    ) -> Res<crate::sharing::automatic::Summary> {
+        use crate::sharing::automatic;
+        if !self.running.borrow().is_empty()
+            || !self.starting.borrow().is_empty()
+            || self.saves.busy()
+        {
+            return Err("有游戏或存档任务运行中，请稍后在「文件共享」手动处理。".into());
+        }
+        let base = self.root.clone();
+        let db = self.lib.borrow().clone();
+        let batch = gio::spawn_blocking(move || automatic::prepare(&base, &db, &ids))
+            .await
+            .map_err(|_| "组件读取中断")?;
+        if batch.empty() {
+            return Err(batch.warnings.join("\n"));
+        }
+        self.lib.borrow_mut().enable_sharing(&self.root)?;
+        if !self.update(|db| batch.register(db)) {
+            return Err("组件清单未能保存，未回收文件。".into());
+        }
+        let base = self.root.clone();
+        let mut result = gio::spawn_blocking(move || automatic::run(&base, batch))
+            .await
+            .map_err(|_| "共享任务中断，请检查文件共享页。")??;
+        if (result.components > 0 || result.duplicates.is_some())
+            && !self.update(|db| {
+                if result.components > 0 {
+                    db.config.last_component_change = result.change;
+                }
+                if let Some(stats) = &result.duplicates {
+                    db.config.last_dedup = Some(stats.clone());
+                }
+            })
+        {
+            result.warnings.push("未能保存本次空间统计。".into());
+        }
+        Ok(result)
     }
     fn apply_import(
         self: &App,
         mut items: Vec<Game>,
         stages: Vec<Staging>,
         updates: Vec<(usize, String, Choices)>,
+        auto_share: bool,
     ) {
         let db = self.lib.borrow();
         let mut dirs = HashSet::new();
@@ -380,6 +454,8 @@ impl Ui {
             self.notify("请等待文件处理完成。");
             return;
         }
+        let requested =
+            auto_share.then(|| items.iter().map(|g| g.id.clone()).collect::<HashSet<_>>());
         let id = items[0].id.clone();
         let count = items.len();
         let n = updates.len();
@@ -448,20 +524,40 @@ impl Ui {
             m.commit();
             let cleanup = placement.commit();
             progress.set_text("游戏已入库，正在检查并清理来源…");
-            let warnings = gio::spawn_blocking(move || cleanup.run())
+            let mut warnings = gio::spawn_blocking(move || cleanup.run())
                 .await
                 .unwrap_or_else(|_| vec!["清理任务中断，请检查原文件。".to_string()]);
+            let mut message = format!("新增 {} 款游戏，更新 {n} 款", count - n);
+            if let Some(ids) = requested {
+                progress.set_text("已入库，正在校验组件并共享本次导入的文件…");
+                match ui.share_imports(ids).await {
+                    Ok(result) => {
+                        let files = result.duplicates.as_ref().map_or(0, |r| r.done);
+                        if result.components == 0 && files == 0 && result.warnings.is_empty() {
+                            message.push_str(" · 没有可自动共享的文件");
+                        } else {
+                            message.push_str(&format!(
+                                " · {} 款共享组件，整文件去重 {files} 处",
+                                result.components
+                            ));
+                        }
+                        warnings.extend(result.warnings);
+                    }
+                    Err(e) => warnings.push(format!("自动共享未完成 · {e}")),
+                }
+            }
             w.destroy();
             ui.storing.set(false);
             if !warnings.is_empty() {
-                ui.problem("游戏已入库，部分原件未能清理", &warnings.join("\n"));
+                ui.problem("游戏已入库，部分操作未完成", &warnings.join("\n"));
             }
             ui.active.replace(id);
             ui.reports.take();
+            ui.drives.invalidate_plan();
             ui.tab.set(0);
             ui.search.set_text("");
             ui.reset();
-            ui.notify(&format!("新增 {} 款游戏，更新 {n} 款", count - n));
+            ui.notify(&message);
             ui.extract_games(false)
         });
     }

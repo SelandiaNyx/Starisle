@@ -571,4 +571,5 @@ mod managed_import {
     }
 }
 
+mod dedup_v17;
 mod migration;

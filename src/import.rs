@@ -1,3 +1,4 @@
+pub(crate) mod engines;
 pub mod inner;
 use crate::{
     archive::{self, Staging},
@@ -94,6 +95,7 @@ impl Group {
 }
 #[derive(Default)]
 pub struct Pending {
+    pub auto_share: bool,
     pub groups: Vec<Group>,
     pub stage: Option<Staging>,
     pub bundles: Vec<inner::Bundle>,
@@ -279,7 +281,7 @@ fn kind(p: &Path, manual: bool) -> Option<Runner> {
     None
 }
 fn engine(p: &Path) -> String {
-    detect(p, |file| file.is_file() || file.is_dir())
+    engines::location(p).0
 }
 fn detect(p: &Path, exists: impl Fn(PathBuf) -> bool) -> String {
     let d = p.parent().unwrap();
@@ -299,7 +301,44 @@ fn detect(p: &Path, exists: impl Fn(PathBuf) -> bool) -> String {
             }
         }
     }
-    if exists(d.join("Game.ini")) || exists(d.join("RGSS")) {
+    if [
+        "Data/BasicData.wolf",
+        "Data/BasicData",
+        "Data.wolf",
+        "Data/Game.dat",
+        "Data/MapData.wolf",
+    ]
+    .iter()
+    .any(|k| exists(d.join(k)))
+    {
+        return "WOLF RPG Editor".into();
+    }
+    if exists(d.join("resources/app.asar"))
+        && (exists(d.join("icudtl.dat")) || exists(d.join("resources.pak")))
+    {
+        return "Electron".into();
+    }
+    if exists(d.join("nw.dll")) || exists(d.join("lib/libnw.so")) {
+        return "NW.js".into();
+    }
+    if exists(d.join("data.win")) || exists(d.join("game.unx")) {
+        return "GameMaker".into();
+    }
+    if [
+        "RGSS",
+        "System/RGSS301.dll",
+        "System/RGSS300.dll",
+        "RGSS102E.dll",
+        "Data/Scripts.rxdata",
+        "Data/Scripts.rvdata",
+        "Data/Scripts.rvdata2",
+        "Game.rgssad",
+        "Game.rgss2a",
+        "Game.rgss3a",
+    ]
+    .iter()
+    .any(|k| exists(d.join(k)))
+    {
         return "RPG Maker".into();
     }
     if exists(d.join("Engine")) || exists(d.join("Content/Paks")) || name(p).contains("-Shipping.")

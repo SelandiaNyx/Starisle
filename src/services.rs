@@ -17,6 +17,7 @@ pub struct Integration {
     pub components: Vec<ComponentPin>,
     pub detected: Vec<ComponentPin>,
     pub scanned: bool,
+    pub probe_revision: u8,
     pub storage_manifest: Option<String>,
 }
 pub struct Resolved {

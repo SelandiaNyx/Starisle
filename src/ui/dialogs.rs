@@ -14,7 +14,25 @@ use std::sync::mpsc;
 type Packed = Option<archive::Staging>;
 enum ImportLocation {
     Ask,
-    Resolved(Option<Root>),
+    Resolved(Option<Root>, bool),
+}
+
+pub(super) fn sharing_choice(body: &Row, enabled: bool) -> gtk::CheckButton {
+    let choice = gtk::CheckButton::with_label("导入后自动共享文件");
+    choice.set_active(enabled);
+    let note = wrapped(
+        "仅处理本次入库的游戏。校验后将可共享组件替换为占位文件，需通过星屿启动，可随时恢复。同盘重复文件自动去重，深度扫描需手动运行。",
+        "small",
+    );
+    choice
+        .bind_property("active", &note, "visible")
+        .sync_create()
+        .build();
+    let box_ = v(4);
+    box_.append(&choice);
+    box_.append(&note);
+    body.append(&box_);
+    choice
 }
 
 pub(super) fn import_notice(body: &Row, games: &[Game]) {
@@ -314,6 +332,7 @@ impl Ui {
         body.set_spacing(7);
         let folder = self.destination_field(&body);
         folder.set_placeholder_text(Some("留空使用默认设置，可临时选择其他硬盘"));
+        let sharing = sharing_choice(&body, false);
         for (i, (ic, title, info, col)) in [
             (
                 "folder",
@@ -356,11 +375,12 @@ impl Ui {
             b.set_child(Some(&r));
             let ui = self.clone();
             let folder = folder.clone();
+            let sharing = sharing.clone();
             let error = error.clone();
             b.connect_clicked(move |b| match ui.import_target(&folder) {
                 Ok(target) => {
                     parent(b).close();
-                    ui.choose_source(i, ImportLocation::Resolved(target));
+                    ui.choose_source(i, ImportLocation::Resolved(target, sharing.is_active()));
                 }
                 Err(e) => complain(&error, &e),
             });
@@ -402,8 +422,8 @@ impl Ui {
         let cb = move |choice: Result<gio::File, glib::Error>| match choice {
             Ok(f) => {
                 if let Some(p) = f.path() {
-                    if let ImportLocation::Resolved(target) = destination {
-                        ui.scan_at(p, i != 0, target)
+                    if let ImportLocation::Resolved(target, auto_share) = destination {
+                        ui.scan_at(p, i != 0, target, auto_share)
                     } else {
                         ui.scan_source(p, i != 0)
                     }
@@ -433,9 +453,11 @@ impl Ui {
             return;
         }
         let (w, body, foot, error) = window(&self.win, "选择导入位置", 525);
+        w.set_default_height(418);
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         body.append(&wrapped(&name, "h2"));
         let folder = self.destination_field(&body);
+        let sharing = sharing_choice(&body, false);
         let go = buttons(&foot, "继续导入");
         w.set_default_widget(Some(&go));
         folder.set_activates_default(true);
@@ -443,13 +465,19 @@ impl Ui {
         go.connect_clicked(move |b| match ui.import_target(&folder) {
             Ok(target) => {
                 parent(b).close();
-                ui.scan_at(p.clone(), allow_game_dir, target)
+                ui.scan_at(p.clone(), allow_game_dir, target, sharing.is_active())
             }
             Err(e) => complain(&error, &e),
         });
         w.present();
     }
-    fn scan_at(self: &App, p: PathBuf, allow_game_dir: bool, target: Option<Root>) {
+    fn scan_at(
+        self: &App,
+        p: PathBuf,
+        allow_game_dir: bool,
+        target: Option<Root>,
+        auto_share: bool,
+    ) {
         if self.storing.get() || self.busy.replace(true) {
             self.notify("已有导入任务正在进行。");
             return;
@@ -524,8 +552,14 @@ impl Ui {
             }
             progress.close();
             match res {
-                Ok(pending) if !pending.bundles.is_empty() => ui.choose_inner(pending),
-                Ok(pending) => ui.scanned(pending),
+                Ok(mut pending) => {
+                    pending.auto_share = auto_share;
+                    if pending.bundles.is_empty() {
+                        ui.scanned(pending)
+                    } else {
+                        ui.choose_inner(pending)
+                    }
+                }
                 Err(msg) => ui.problem("导入提示", &msg),
             }
             glib::ControlFlow::Break
@@ -549,16 +583,23 @@ impl Ui {
                 vec![game],
                 pending.stage.into_iter().collect(),
                 super::updates::Mode::Single,
+                pending.auto_share,
             );
         } else {
             self.review_groups(pending)
         }
     }
-    fn finish_import(self: &App, items: Vec<Game>, stage: &RefCell<Packed>) -> bool {
+    fn finish_import(
+        self: &App,
+        items: Vec<Game>,
+        stage: &RefCell<Packed>,
+        auto_share: bool,
+    ) -> bool {
         self.route(
             items,
             stage.take().into_iter().collect(),
             super::updates::Mode::Selected,
+            auto_share,
         );
         true
     }
@@ -632,6 +673,7 @@ impl Ui {
             .collect::<HashSet<_>>()
             .len();
         let folders = groups.iter().filter(|g| !g.packed()).count();
+        let sharing = sharing_choice(&body, pending.auto_share);
         let stage = RefCell::new(pending.stage);
         let passwords = RefCell::new(pending.passwords);
         let line = h(10);
@@ -1012,10 +1054,10 @@ impl Ui {
                 }
                 let ready = prepared.take();
                 parent(b).close();
-                ui.import_selected(chosen, passwords.take(), ready);
+                ui.import_selected(chosen, passwords.take(), ready, sharing.is_active());
                 return;
             }
-            if ui.finish_import(chosen, &stage) {
+            if ui.finish_import(chosen, &stage, sharing.is_active()) {
                 parent(b).close()
             } else {
                 complain(&error, "无法保存游戏库。")
@@ -1028,6 +1070,7 @@ impl Ui {
         chosen: Vec<Game>,
         mut passwords: archive::Passwords,
         prepared: import::inner::Ready,
+        auto_share: bool,
     ) {
         self.busy.set(true);
         let (w, body, foot, _) = window(&self.win, "正在批量导入", 480);
@@ -1061,7 +1104,12 @@ impl Ui {
             };
             let added = out.games.len();
             if added > 0 {
-                ui.route(out.games, out.stages, super::updates::Mode::Selected)
+                ui.route(
+                    out.games,
+                    out.stages,
+                    super::updates::Mode::Selected,
+                    auto_share,
+                )
             }
             if !out.errors.is_empty() {
                 ui.problem(
@@ -1196,7 +1244,13 @@ impl Ui {
     pub(super) fn edit(self: &App, game: Game, new: bool, stage: Packed) {
         self.edit_at(game, new, stage, "general")
     }
+    pub(super) fn edit_import(self: &App, game: Game, stage: Packed, auto_share: bool) {
+        self.edit_form(game, true, stage, "general", auto_share)
+    }
     pub(super) fn edit_at(self: &App, game: Game, new: bool, stage: Packed, tab: &str) {
+        self.edit_form(game, new, stage, tab, false)
+    }
+    fn edit_form(self: &App, game: Game, new: bool, stage: Packed, tab: &str, auto_share: bool) {
         if self.storing.get() {
             self.notify("正在处理文件，请完成后再修改游戏设置。");
             return;
@@ -1256,17 +1310,31 @@ impl Ui {
         let component_choices = super::center::component_controls(&self.root, &game, &packs);
         let body = base.clone();
         let archive = Rc::new(RefCell::new(stage));
+        let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
+        let sharing = if new {
+            sharing_choice(&body, auto_share)
+        } else {
+            gtk::CheckButton::new()
+        };
         if new && !self.lib.borrow().games.is_empty() {
             let manual = btn("history", "指定旧版…", "", 1);
             let target = game.clone();
+            let chosen_title = title.clone();
             let app = self.clone();
             let packed = archive.clone();
+            let sharing = sharing.clone();
             manual.connect_clicked(move |b| {
+                let mut target = target.clone();
+                let custom = val(&chosen_title);
+                if !custom.is_empty() {
+                    target.title = custom;
+                }
                 parent(b).close();
                 app.route(
-                    vec![target.clone()],
+                    vec![target],
                     packed.take().into_iter().collect(),
                     super::updates::Mode::Manual,
+                    sharing.is_active(),
                 );
             });
             foot.append(&manual);
@@ -1275,7 +1343,6 @@ impl Ui {
         if new {
             import_notice(&body, std::slice::from_ref(&game));
         }
-        let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
         body.append(&row);
         let note = wrapped(
             &format!("游戏版本    {}", game.version_note()),
@@ -1610,7 +1677,7 @@ impl Ui {
                 return;
             }
             let ok = if new {
-                ui.finish_import(vec![g], &archive)
+                ui.finish_import(vec![g], &archive, sharing.is_active())
             } else {
                 let success = ui.update(|db| {
                     if let Some(old) = db.games.iter_mut().find(|x| x.id == g.id) {

@@ -27,7 +27,11 @@ impl Ui {
             .games
             .iter()
             .filter(|g| {
-                (force || !g.integration.scanned) && !crate::sharing::managed(&self.root, g)
+                (force
+                    || !g.integration.scanned
+                    || (g.integration.detected.is_empty()
+                        && g.integration.probe_revision < crate::import::engines::REVISION))
+                    && !crate::sharing::managed(&self.root, g)
             })
             .cloned()
             .collect();
@@ -48,26 +52,31 @@ impl Ui {
                 let mut done = vec![];
                 for g in chunk {
                     let root = ui.root.clone();
-                    let game = g.clone();
-                    let result = gio::spawn_blocking(move || catalog::extract(&root, &game))
-                        .await
-                        .unwrap_or_else(|_| Err("读取资源失败".into()));
+                    let mut game = g.clone();
+                    let result = gio::spawn_blocking(move || {
+                        catalog::index(&root, &mut game)?;
+                        Ok::<_, String>((game.integration, game.engine))
+                    })
+                    .await
+                    .unwrap_or_else(|_| Err("读取资源失败".into()));
                     match result {
-                        Ok(pins) => {
-                            count += pins.len();
-                            done.push((&g.id, &g.exe, pins))
+                        Ok((pins, engine)) => {
+                            count += pins.detected.len();
+                            done.push((&g.id, &g.exe, pins, engine))
                         }
                         Err(e) => fail.push(format!("{} · {e}", g.title)),
                     }
                 }
                 if !done.is_empty()
                     && !ui.update(|db| {
-                        for (id, path, pins) in done {
+                        for (id, path, pins, engine) in done {
                             if let Some(g) =
                                 db.games.iter_mut().find(|v| &v.id == id && &v.exe == path)
                             {
-                                g.integration.detected = pins;
-                                g.integration.scanned = true;
+                                g.engine = engine;
+                                g.integration.probe_revision = pins.probe_revision;
+                                g.integration.detected = pins.detected;
+                                g.integration.scanned = pins.scanned;
                             }
                         }
                     })
@@ -322,7 +331,7 @@ impl Ui {
             } else if self.indexing.get() {
                 "识别完成后，组件会自动显示在这里。"
             } else {
-                "导入 Unity 或 RPG Maker 游戏后，可在这里查看识别到的组件。"
+                "导入 Unity、RPG Maker、Electron 等游戏后，可在这里查看识别到的组件。"
             };
             let l = wrapped(t, "muted");
             l.set_margin_top(56);
