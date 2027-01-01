@@ -246,3 +246,131 @@ fn missing_app_info_requires_a_unique_product() {
         assert_eq!(l.report().count, usize::from(studio == "One"));
     }
 }
+
+#[test]
+fn limit_only_counts_timed_and_exit_snapshots() {
+    let mut l = Lab::new();
+    l.settings.auto_keep = 2;
+    let p = l.slot("save/a.sav", b"A");
+    let oldest = l.backup(Reason::Exit).unwrap().unwrap();
+    let manual = l.backup(Reason::Manual).unwrap().unwrap();
+    fs::write(&p, b"B").unwrap();
+    let before = l.backup(Reason::BeforeRestore).unwrap().unwrap();
+    fs::write(&p, b"C").unwrap();
+    let second = l.backup(Reason::Timed).unwrap().unwrap();
+    fs::write(&p, b"D").unwrap();
+    let third = l.backup(Reason::Exit).unwrap().unwrap();
+    assert_eq!(l.report().history.len(), 4);
+    assert!(!oldest.path.exists());
+    for kept in [&manual, &before, &second, &third] {
+        assert!(kept.path.is_dir())
+    }
+    l.game.auto_keep = Some(1);
+    assert!(l.backup(Reason::Exit).unwrap().is_none());
+    assert!(!second.path.exists());
+    assert!(manual.path.exists() && before.path.exists() && third.path.exists());
+    l.game.auto_keep = Some(0);
+    fs::write(&p, b"E").unwrap();
+    l.backup(Reason::Timed).unwrap();
+    assert_eq!(l.report().history.len(), 4);
+    assert_eq!(fs::read(p).unwrap(), b"E");
+}
+#[test]
+fn retention_legacy_defaults_and_overrides_roundtrip() {
+    let l = Lab::new();
+    let root = &l.root;
+    let mut db = Library {
+        games: vec![l.game.clone()],
+        ..Default::default()
+    };
+    assert_eq!(db.saves.auto_keep, 10);
+    assert_eq!(
+        serde_json::from_str::<Library>(r#"{"version":3}"#)
+            .unwrap()
+            .saves
+            .auto_keep,
+        0
+    );
+    let mut v = serde_json::to_value(&db).unwrap();
+    v["saves"].as_object_mut().unwrap().remove("auto_keep");
+    assert_eq!(
+        serde_json::from_value::<Library>(v)
+            .unwrap()
+            .saves
+            .auto_keep,
+        0
+    );
+    db.games[0].auto_keep = Some(16);
+    db.saves.auto_keep = 4;
+    db.save(root).unwrap();
+    let reloaded = Library::load(root).unwrap();
+    assert_eq!(reloaded.saves.limit(&reloaded.games[0]), 16);
+    assert_eq!(reloaded.saves.limit(&l.game), 4);
+}
+#[test]
+fn deletion_only_affects_explicit_records_and_checks_layout() {
+    let l = Lab::new();
+    let p = l.slot("save/a.sav", b"current");
+    let manual = l.backup(Reason::Manual).unwrap().unwrap();
+    let safety = l.backup(Reason::BeforeRestore).unwrap().unwrap();
+    let keep = l.backup(Reason::Manual).unwrap().unwrap();
+    fs::write(safety.path.join("extra"), b"not managed").unwrap();
+    let keys = [manual.key.clone(), safety.key.clone()];
+    assert!(delete_selected(&l.root, &l.game, &keys).is_err());
+    assert!(manual.path.exists());
+    fs::remove_file(safety.path.join("extra")).unwrap();
+    assert!(delete_selected(&l.root, &l.game, &["../outside".into()]).is_err());
+    assert_eq!(delete_selected(&l.root, &l.game, &keys).unwrap(), 2);
+    assert_eq!(l.report().history.len(), 1);
+    assert!(!manual.path.exists() && !safety.path.exists() && keep.path.exists());
+    assert_eq!(fs::read(p).unwrap(), b"current");
+}
+#[test]
+fn failed_or_offline_backup_never_prunes_good_snapshots() {
+    let mut l = Lab::new();
+    let disk = l.tree.0.join("disk");
+    fs::create_dir(&disk).unwrap();
+    let loc = Location::select(&disk, &l.root, &[]).unwrap();
+    l.settings.location = Some(loc.clone());
+    let p = l.slot("save/a.sav", b"A");
+    let first = l.backup(Reason::Timed).unwrap().unwrap();
+    l.settings.auto_keep = 1;
+    fs::rename(&disk, l.tree.0.join("unplugged")).unwrap();
+    fs::write(&p, b"B").unwrap();
+    assert!(l.backup(Reason::Exit).is_err());
+    assert_eq!(l.report().history.len(), 1);
+    l.settings.location = None;
+    assert!(l.backup(Reason::Timed).is_err());
+    assert_eq!(l.report().history.len(), 2);
+    fs::rename(l.tree.0.join("unplugged"), &disk).unwrap();
+    let latest = &l.report().history[0];
+    let data = stored(&latest.path, 0);
+    fs::write(&data, b"X").unwrap();
+    assert!(prune(&l.root, &l.game, &l.settings, None).is_err());
+    assert!(first.path.is_dir());
+    fs::write(&data, b"B").unwrap();
+    assert!(prune(&l.root, &l.game, &l.settings, Some(&[])).is_err());
+    assert!(l.backup(Reason::Exit).unwrap().is_none());
+    assert!(!first.path.exists());
+    assert_eq!(l.report().history.len(), 1);
+}
+#[test]
+fn interrupted_cleanup_requires_matching_manifest() {
+    let l = Lab::new();
+    l.slot("save/a.sav", b"A");
+    l.slot("save/b.sav", b"B");
+    let r = l.backup(Reason::Manual).unwrap().unwrap();
+    let (s, manifest) = load(&l.root, &l.game, &r.key).unwrap();
+    let stage = r.path.with_file_name(format!(".deleting-{}", s.id));
+    fs::rename(&r.path, &stage).unwrap();
+    fs::remove_file(stored(&stage, 0)).unwrap();
+    let keys = [r.key];
+    let file = stage.join("manifest.json");
+    fs::write(&file, b"wrong").unwrap();
+    assert!(delete_selected(&l.root, &l.game, &keys).is_err());
+    assert!(stored(&stage, 1).exists());
+    fs::write(file, manifest).unwrap();
+    assert_eq!(delete_selected(&l.root, &l.game, &keys).unwrap(), 1);
+    assert!(!stage.exists());
+    assert!(l.report().history.is_empty());
+}

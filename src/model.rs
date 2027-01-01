@@ -67,6 +67,8 @@ pub struct Game {
     pub last_good: Option<crate::runtimes::inventory::Choice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_keep: Option<u16>,
     pub cover: PathBuf,
     pub workdir: PathBuf,
     pub args: String,
@@ -101,9 +103,26 @@ impl Game {
             || matches!((&self.origin,&other.origin),(Some((a,_)),Some((b,_))) if a==b)
     }
 }
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Connections {
+    One,
+    #[default]
+    Two,
+    Four,
+}
+impl Connections {
+    pub fn count(self) -> u64 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
+        }
+    }
+}
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub download_connections: Connections,
     pub prefer_wine: bool,
     pub wine: String,
     pub umu: String,
@@ -125,6 +144,7 @@ pub struct Library {
     pub version: u32,
     pub games: Vec<Game>,
     pub config: Config,
+    #[serde(default = "crate::saves::Settings::legacy")]
     pub saves: crate::saves::Settings,
     pub list: bool,
     pub order: u32,

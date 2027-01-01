@@ -316,6 +316,7 @@ pub fn replace(root: &Path, mut old: Game, mut new: Game, choices: &Choices) -> 
         new.wine = old.wine.clone();
         new.proton = old.proton.clone();
         new.umu = old.umu.clone();
+        new.auto_keep = old.auto_keep;
         new.display = old.display.clone();
         new.args = old.args.clone();
         new.cover = old.cover.clone();

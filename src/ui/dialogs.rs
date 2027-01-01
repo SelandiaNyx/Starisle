@@ -816,6 +816,7 @@ impl Ui {
                 return;
             }
             let cfg = Config {
+                download_connections: ui.lib.borrow().config.download_connections,
                 prefer_wine: default_runner.selected() == 1,
                 wine: val(&wine),
                 umu: val(&umu),

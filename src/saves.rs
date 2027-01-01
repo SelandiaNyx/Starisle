@@ -16,7 +16,9 @@ use std::{
 use uuid::Uuid;
 mod detect;
 mod restore;
+mod retention;
 pub use restore::restore;
+pub use retention::{delete_selected, excess, prune};
 #[cfg(test)]
 mod tests;
 
@@ -27,11 +29,34 @@ pub enum Schedule {
     Timed,
     Manual,
 }
-#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub location: Option<Location>,
     pub schedule: Schedule,
+    // A 0.7 installation keeps all history until the user chooses a cap.
+    #[serde(default)]
+    pub auto_keep: u16,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            location: None,
+            schedule: Schedule::Exit,
+            auto_keep: 10,
+        }
+    }
+}
+impl Settings {
+    pub fn legacy() -> Self {
+        Self {
+            auto_keep: 0,
+            ..Self::default()
+        }
+    }
+    pub fn limit(&self, g: &Game) -> u16 {
+        g.auto_keep.unwrap_or(self.auto_keep)
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
@@ -46,6 +71,9 @@ pub enum Reason {
     BeforeRestore,
 }
 impl Reason {
+    pub fn automatic(self) -> bool {
+        matches!(self, Self::Exit | Self::Timed)
+    }
     pub fn title(self) -> &'static str {
         match self {
             Self::Manual => "手动备份",
@@ -465,7 +493,13 @@ pub fn backup(
     if files.is_empty() {
         return Ok(None);
     }
-    save(root, game, settings, reason, files)
+    let saved = save(root, game, settings, reason, files)?;
+    // Retry deferred cleanup on unchanged, verified snapshots too.
+    if reason.automatic() && settings.limit(game) > 0 {
+        prune(root, game, settings, None)
+            .map_err(|e| format!("当前存档已有备份，历史清理未完成。{e}"))?;
+    }
+    Ok(saved)
 }
 fn save(
     root: &Path,
@@ -478,7 +512,7 @@ fn save(
     let location = settings.location(root);
     location.open()?;
     let (history, _) = records(root, game)?;
-    if matches!(reason, Reason::Exit | Reason::Timed) {
+    if reason.automatic() {
         if let Some(last) = history.first() {
             let (old, bytes) = load(root, game, &last.key)?;
             if old.location == location && old.files == files && old.verify(&bytes).is_ok() {

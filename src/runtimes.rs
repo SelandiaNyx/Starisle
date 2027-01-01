@@ -1,7 +1,7 @@
 //! Explicit, side-by-side installs from a fixed GitHub Releases catalogue.
 use crate::{launch, model::*};
 use serde::Deserialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::{
     fs,
     os::unix::fs::DirBuilderExt,
@@ -10,6 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 pub mod inventory;
+mod transfer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
@@ -159,7 +160,7 @@ impl Kind {
             "https://api.github.com/repos/{}/releases?per_page=30",
             self.repo()
         );
-        let raw = request(&url, 8 * 1024 * 1024, None)?;
+        let raw = request(&url, 8 * 1024 * 1024)?;
         serde_json::from_slice(&raw).map_err(err)
     }
     pub fn releases(self, docs: &[Response]) -> Res<Vec<Release>> {
@@ -270,7 +271,7 @@ pub struct Release {
     url: String,
     hash: String,
 }
-fn request(url: &str, size: u64, destination: Option<(&Path, &AtomicBool)>) -> Res<Vec<u8>> {
+fn curl() -> Command {
     let mut cmd = Command::new("curl");
     cmd.args([
         "-q",
@@ -284,39 +285,26 @@ fn request(url: &str, size: u64, destination: Option<(&Path, &AtomicBool)>) -> R
         "--fail",
         "--silent",
         "--show-error",
-        "--retry",
-        "2",
         "--connect-timeout",
         "16",
-        "--max-time",
-        if destination.is_some() { "2400" } else { "45" },
-        "--max-filesize",
-        &size.to_string(),
         "--user-agent",
         concat!("Starisle/", env!("CARGO_PKG_VERSION")),
     ]);
-    let o = if let Some((path, stop)) = destination {
-        let mut download = cmd
-            .arg("--output")
-            .arg(path)
-            .arg(url)
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("无法调用 curl，{e}"))?;
-        while download.try_wait().map_err(err)?.is_none() {
-            if stop.load(Ordering::Relaxed) {
-                let _ = download.kill();
-                let _ = download.wait();
-                return Err("下载已取消，未更改已安装的版本。".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(160));
-        }
-        download.wait_with_output().map_err(err)?
-    } else {
-        cmd.arg(url)
-            .output()
-            .map_err(|e| format!("无法调用 curl，{e}"))?
-    };
+    cmd
+}
+fn request(url: &str, size: u64) -> Res<Vec<u8>> {
+    let o = curl()
+        .args([
+            "--retry",
+            "2",
+            "--max-time",
+            "45",
+            "--max-filesize",
+            &size.to_string(),
+        ])
+        .arg(url)
+        .output()
+        .map_err(|e| format!("无法调用 curl，{e}"))?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr)
             .trim()
@@ -333,29 +321,6 @@ impl Drop for Stage {
     }
 }
 impl Release {
-    pub fn install(&self, root: &Path, progress: &Path, stop: &AtomicBool) -> Res<PathBuf> {
-        let base = self.kind.folder(root);
-        fs::create_dir_all(&base).map_err(err)?;
-        if progress.parent() != Some(base.as_path()) {
-            return Err("下载目录无效。".into());
-        }
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(progress)
-            .map_err(err)?;
-        let temp = Stage(progress.to_owned());
-        let file = temp.0.join("download");
-        request(&self.url, self.bytes, Some((&file, stop)))?;
-        if stop.load(Ordering::Relaxed) {
-            return Err("下载已取消。".into());
-        }
-        self.unpack(&base, &file)
-    }
-    pub fn progress_dir(&self, root: &Path) -> PathBuf {
-        self.kind
-            .folder(root)
-            .join(format!(".tmp-{}", Uuid::new_v4()))
-    }
     fn unpack(&self, base: &Path, file: &Path) -> Res<PathBuf> {
         if file.metadata().map_err(err)?.len() != self.bytes {
             return Err("下载长度不符。".into());
@@ -493,7 +458,12 @@ mod tests {
         let r = kind.releases(&kind.fetch().unwrap()).unwrap().remove(0);
         let temp = Stage(std::env::temp_dir().join(format!("runner-test-{}", Uuid::new_v4())));
         let path = r
-            .install(&temp.0, &r.progress_dir(&temp.0), &AtomicBool::new(false))
+            .install(
+                &temp.0,
+                &r.progress_dir(&temp.0),
+                &AtomicBool::new(false),
+                Connections::default(),
+            )
             .unwrap();
         assert!(kind.installed(&temp.0).contains(&path));
         println!("Verified {}", r.label);

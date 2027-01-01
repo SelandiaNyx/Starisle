@@ -26,6 +26,7 @@ pub(super) struct Hub {
     filter: Cell<Filter>,
     expanded: RefCell<String>,
     confirm: RefCell<String>,
+    checked: RefCell<HashSet<String>>,
     history_limit: Cell<usize>,
 }
 impl Hub {
@@ -39,6 +40,8 @@ impl Hub {
 enum Task {
     Backup(Reason),
     Restore(String),
+    Delete(Vec<String>),
+    Trim(Vec<String>),
 }
 fn button(text: &str, css: &str) -> Button {
     let b = btn("", text, css, 0);
@@ -90,6 +93,7 @@ impl Ui {
     pub(super) fn open_saves(self: &App) {
         self.tab.set(PAGE);
         self.saves.confirm.take();
+        self.saves.checked.borrow_mut().clear();
         self.search.set_text("");
         self.sc.vadjustment().set_value(0.);
         self.scan_saves()
@@ -149,7 +153,18 @@ impl Ui {
             }
             return;
         }
-        self.run_save_jobs(vec![game.clone()], Task::Backup(reason));
+        // The user can adjust a game's limit while it is running.
+        let Some(current) = self
+            .lib
+            .borrow()
+            .games
+            .iter()
+            .find(|g| g.id == game.id)
+            .cloned()
+        else {
+            return;
+        };
+        self.run_save_jobs(vec![current], Task::Backup(reason));
     }
     fn run_save_jobs(self: &App, mut games: Vec<Game>, task: Task) {
         let auto = matches!(task, Task::Backup(Reason::Exit | Reason::Timed));
@@ -160,6 +175,7 @@ impl Ui {
         let label = match &task {
             Task::Backup(_) => "正在备份",
             Task::Restore(_) => "正在恢复",
+            Task::Trim(_) | Task::Delete(_) => "正在清理",
         };
         games.retain(|g| {
             !self.saves.locked(&g.id) && (auto || !self.running.borrow().contains(&g.id))
@@ -177,6 +193,7 @@ impl Ui {
             self.saves.errors.borrow_mut().remove(&g.id);
         }
         self.saves.confirm.take();
+        self.saves.checked.borrow_mut().clear();
         self.save_refresh();
         let ui = self.clone();
         let settings = self.lib.borrow().saves.clone();
@@ -205,6 +222,10 @@ impl Ui {
                         })
                     }
                     Task::Restore(key) => saves::restore(&root, &g, &settings, key).map(Some),
+                    Task::Delete(keys) => saves::delete_selected(&root, &g, keys)
+                        .map(|n| Some(format!("已删除 {n} 份历史备份。"))),
+                    Task::Trim(keys) => saves::prune(&root, &g, &settings, Some(keys))
+                        .map(|n| Some(format!("已清理 {n} 份超额自动备份。"))),
                 })
                 .await
                 .unwrap_or_else(|_| Err("存档任务意外停止，请检查磁盘。".into()));
@@ -466,9 +487,13 @@ impl Ui {
         });
         row.append(&choose);
         row.append(&space());
-        let note = txt("自动备份会跳过未变化的存档", "small");
-        row.append(&note);
+        row.append(&txt("默认保留", "h3"));
+        self.limit_controls(&row, None, db.saves.auto_keep);
         content.append(&row);
+        content.append(&wrapped(
+            "0 表示不限。下次自动备份时清理最早的超额记录，手动备份和恢复前备份不参与自动清理。",
+            "small",
+        ));
         panel.append(&content);
         self.body.append(&panel);
     }
@@ -580,7 +605,7 @@ impl Ui {
             self.body.append(&label);
         }
         for g in games.iter().take(self.limit.get()) {
-            self.save_row(g, rows.get(&g.id))
+            self.save_row(g, rows.get(&g.id), db.saves.auto_keep)
         }
         if games.len() > self.limit.get() {
             let more = button("显示更多游戏", "");
@@ -592,7 +617,7 @@ impl Ui {
             self.body.append(&more)
         }
     }
-    fn save_row(self: &App, g: &Game, report: Option<&Report>) {
+    fn save_row(self: &App, g: &Game, report: Option<&Report>, default_limit: u16) {
         let panel = area(V, 0, "runtime-line");
         panel.set_margin_bottom(9);
         let line = h(12);
@@ -680,6 +705,7 @@ impl Ui {
             ui.saves
                 .expanded
                 .replace(if open { String::new() } else { target.clone() });
+            ui.saves.checked.borrow_mut().clear();
             ui.saves.history_limit.set(6);
             ui.saves.confirm.take();
             ui.render()
@@ -742,9 +768,21 @@ impl Ui {
                         "error",
                     ))
                 }
+                detail.append(&sep());
+                let limits = h(8);
+                limits.append(&txt("自动备份上限", "h3"));
+                limits.append(&space());
+                self.limit_controls(&limits, Some(g), default_limit);
+                detail.append(&limits);
                 if !r.history.is_empty() {
                     detail.append(&sep());
-                    detail.append(&txt("备份历史", "h3"));
+                    self.manage_history(
+                        g,
+                        r,
+                        &detail,
+                        default_limit,
+                        busy || running || self.saves.editing.get(),
+                    );
                     for record in r.history.iter().take(self.saves.history_limit.get()) {
                         self.history_row(
                             g,
@@ -772,6 +810,24 @@ impl Ui {
     }
     fn history_row(self: &App, g: &Game, r: &Record, detail: &Row, blocked: bool) {
         let row = h(10);
+        let select = gtk::CheckButton::new();
+        select.set_active(self.saves.checked.borrow().contains(&r.key));
+        select.set_hexpand(true);
+        select.add_css_class("snapshot");
+        select.set_sensitive(!blocked);
+        let key = r.key.clone();
+        let ui = self.clone();
+        select.connect_toggled(move |b| {
+            if b.is_active() {
+                ui.saves.checked.borrow_mut().insert(key.clone());
+            } else {
+                ui.saves.checked.borrow_mut().remove(&key);
+            }
+            ui.saves.confirm.take();
+            let ui = ui.clone();
+            glib::idle_add_local_once(move || ui.render());
+        });
+        row.append(&select);
         let text = v(3);
         text.set_hexpand(true);
         text.set_valign(Align::Center);
@@ -785,13 +841,13 @@ impl Ui {
         );
         note.set_tooltip_text(Some(&show_path(&r.path)));
         text.append(&note);
-        row.append(&text);
+        select.set_child(Some(&text));
         row.append(&self.open_save_folder(r.path.clone()));
         let active = *self.saves.confirm.borrow() == r.key;
         let action = button(if active { "取消" } else { "恢复" }, "");
         let key = r.key.clone();
         let ui = self.clone();
-        action.set_sensitive(!blocked || active);
+        action.set_sensitive((!blocked && self.saves.checked.borrow().is_empty()) || active);
         action.connect_clicked(move |_| {
             ui.saves
                 .confirm
@@ -822,18 +878,217 @@ impl Ui {
             inner.append(&accept);
             confirm.append(&inner);
             detail.append(&confirm);
-            let view = self.sc.clone();
-            let box_ = self.body.clone();
-            glib::timeout_add_local_once(Duration::from_millis(180), move || {
-                if let Some(rect) = confirm.compute_bounds(&box_) {
-                    let y = rect.y() as f64;
-                    let adj = view.vadjustment();
-                    let bottom = y + rect.height() as f64 + 60.;
-                    if bottom > adj.value() + adj.page_size() {
-                        adj.set_value(bottom - adj.page_size());
-                    }
+            self.reveal_save_confirmation(confirm);
+        }
+    }
+    fn reveal_save_confirmation(&self, confirm: Row) {
+        let view = self.sc.clone();
+        let box_ = self.body.clone();
+        glib::timeout_add_local_once(Duration::from_millis(180), move || {
+            if let Some(rect) = confirm.compute_bounds(&box_) {
+                let y = rect.y() as f64;
+                let adj = view.vadjustment();
+                let bottom = y + rect.height() as f64 + 60.;
+                if bottom > adj.value() + adj.page_size() {
+                    adj.set_value(bottom - adj.page_size());
+                }
+            }
+        });
+    }
+    fn limit_controls(self: &App, row: &Row, g: Option<&Game>, default: u16) {
+        let controls = h(4);
+        let field = gtk::Entry::new();
+        field.set_input_purpose(gtk::InputPurpose::Digits);
+        field.set_width_chars(4);
+        field.set_max_width_chars(5);
+        field.set_max_length(5);
+        field.set_text(&g.and_then(|g| g.auto_keep).unwrap_or(default).to_string());
+        field.set_tooltip_text(Some("输入 0 到 9999 的整数，0 表示不限。"));
+        controls.append(&field);
+        for (sign, delta) in [("−", -1), ("+", 1)] {
+            let step = button(sign, "save-step");
+            let input = field.clone();
+            step.connect_clicked(move |_| {
+                let n = input.text().parse::<i32>().unwrap_or_default();
+                input.set_text(&(n + delta).clamp(0, 9999).to_string())
+            });
+            controls.append(&step)
+        }
+        let inherit = gtk::CheckButton::with_label("跟随默认");
+        if let Some(game) = g {
+            inherit.set_active(game.auto_keep.is_none());
+            controls.set_sensitive(!inherit.is_active());
+            let group = controls.clone();
+            let value = field.clone();
+            inherit.connect_toggled(move |b| {
+                group.set_sensitive(!b.is_active());
+                if b.is_active() {
+                    value.set_text(&default.to_string())
                 }
             });
+            row.append(&inherit)
         }
+        row.append(&controls);
+        row.append(&txt("份", "muted"));
+        let save = button("保存", "");
+        save.set_sensitive(!self.saves.busy());
+        let id = g.map(|game| game.id.clone());
+        let ui = self.clone();
+        save.connect_clicked(move |_| {
+            if ui.saves.busy() {
+                ui.notify("请等待存档任务完成。");
+                return;
+            }
+            let Ok(n @ 0..=9999) = field.text().trim().parse::<u16>() else {
+                ui.notify("请输入 0 到 9999 的整数，0 表示不限。");
+                return;
+            };
+            let follow = inherit.is_active();
+            if ui.update(|db| match &id {
+                Some(id) => {
+                    if let Some(game) = db.games.iter_mut().find(|g| &g.id == id) {
+                        game.auto_keep = (!follow).then_some(n)
+                    }
+                }
+                None => db.saves.auto_keep = n,
+            }) {
+                ui.saves.confirm.take();
+                ui.render();
+                ui.notify(if follow {
+                    "已改为跟随默认上限。"
+                } else if n == 0 {
+                    "自动备份保留数量已设为不限。"
+                } else {
+                    "已保存上限。下次自动备份时生效，也可以在历史中立即清理。"
+                })
+            }
+        });
+        row.append(&save);
+    }
+    fn manage_history(self: &App, g: &Game, r: &Report, detail: &Row, default: u16, blocked: bool) {
+        let auto = r.history.iter().filter(|r| r.reason.automatic()).count();
+        let bytes = r.history.iter().map(|r| r.bytes).sum();
+        let expired = saves::excess(&r.history, g.auto_keep.unwrap_or(default));
+        let picked = r
+            .history
+            .iter()
+            .filter(|r| self.saves.checked.borrow().contains(&r.key))
+            .collect::<Vec<_>>();
+        let head = h(8);
+        let summary = v(3);
+        summary.append(&txt("备份历史", "h3"));
+        summary.append(&one(
+            &format!(
+                "共 {} 份 · 自动 {auto} 份 · {}",
+                r.history.len(),
+                size(bytes)
+            ),
+            "small",
+        ));
+        head.append(&summary);
+        let delete_mode = self.saves.confirm.borrow().as_str() == "delete";
+        let trim_mode = self.saves.confirm.borrow().as_str() == "trim";
+        if !expired.is_empty() && picked.is_empty() {
+            let trim = button(if trim_mode { "取消" } else { "清理超额" }, "");
+            trim.set_sensitive(!blocked);
+            let ui = self.clone();
+            trim.connect_clicked(move |_| {
+                ui.saves.confirm.replace(if trim_mode {
+                    String::new()
+                } else {
+                    "trim".into()
+                });
+                ui.render()
+            });
+            head.append(&trim)
+        }
+        let label = if delete_mode {
+            "取消".into()
+        } else if picked.is_empty() {
+            "删除所选".into()
+        } else {
+            format!("删除所选  {}", picked.len())
+        };
+        let delete = button(
+            &label,
+            if picked.is_empty() || delete_mode {
+                ""
+            } else {
+                "danger"
+            },
+        );
+        delete.set_sensitive(!blocked && !picked.is_empty());
+        let ui = self.clone();
+        delete.connect_clicked(move |_| {
+            ui.saves.confirm.replace(if delete_mode {
+                String::new()
+            } else {
+                "delete".into()
+            });
+            ui.render()
+        });
+        head.append(&delete);
+        detail.append(&head);
+        let (verb, items) = if delete_mode {
+            ("已选", picked)
+        } else if trim_mode {
+            ("超额自动", expired)
+        } else {
+            return;
+        };
+        if items.is_empty() {
+            return;
+        }
+        let panel = area(V, 0, "save-confirm");
+        let inner = v(8);
+        margins(&inner, 12, 10);
+        let bytes = items.iter().map(|r| r.bytes).sum();
+        inner.append(&wrapped(
+            &format!(
+                "将永久删除 {} 份{verb}备份，合计 {}。当前游戏存档不受影响。",
+                items.len(),
+                size(bytes)
+            ),
+            "sub",
+        ));
+        let protected = items.iter().filter(|r| !r.reason.automatic()).count();
+        if protected > 0 {
+            inner.append(&wrapped(
+                &format!("所选记录包含 {protected} 份手动或恢复前备份。删除后无法撤回。"),
+                "error",
+            ))
+        }
+        for r in items.iter().take(4) {
+            inner.append(&txt(
+                &format!(
+                    "{}    ·    {}    ·    {}",
+                    time(r.created),
+                    r.reason.title(),
+                    size(r.bytes)
+                ),
+                "muted",
+            ))
+        }
+        if items.len() > 4 {
+            inner.append(&txt(&format!("另有 {} 份", items.len() - 4), "muted"))
+        }
+        let confirm = button("确认删除", "danger");
+        confirm.set_sensitive(!blocked);
+        confirm.set_halign(Align::End);
+        let keys = items.into_iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let ui = self.clone();
+        let game = g.clone();
+        confirm.connect_clicked(move |_| {
+            let task = if trim_mode {
+                Task::Trim(keys.clone())
+            } else {
+                Task::Delete(keys.clone())
+            };
+            ui.run_save_jobs(vec![game.clone()], task)
+        });
+        inner.append(&confirm);
+        panel.append(&inner);
+        detail.append(&panel);
+        self.reveal_save_confirmation(panel);
     }
 }

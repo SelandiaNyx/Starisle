@@ -10,7 +10,9 @@
 
 ## 排查存档问题
 
-存档管理入口在 src/ui/save_ui.rs。识别逻辑见 src/saves/detect.rs，备份写入和历史索引见 src/saves.rs，恢复和失败回滚见 src/saves/restore.rs。核对游戏编号、save_dir、library.json 中的 saves 配置、save-index 下的本地清单以及备份盘上的位置标记。用户存档、清单和备份仓库均属于私有数据。测试请使用临时目录中的模拟存档。
+存档管理入口在 src/ui/save_ui.rs。识别逻辑见 src/saves/detect.rs，备份写入和历史索引见 src/saves.rs，恢复和失败回滚见 src/saves/restore.rs，自动清理和勾选删除见 src/saves/retention.rs。核对游戏编号、save_dir、library.json 中的 saves 配置、save-index 下的本地清单以及备份盘上的位置标记。用户存档、清单和备份仓库均属于私有数据。测试请使用临时目录中的模拟存档。
+
+运行环境的下载和续传见 src/runtimes/transfer.rs。分段缓存以安装包的 SHA-256 区分，位于 runners/ 下对应分支的 .partial-* 目录。请勿在公开报告里附上含临时访问参数的下载地址。
 
 ## 构建和验证
 

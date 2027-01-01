@@ -26,30 +26,57 @@ enum Job {
     Download {
         release: Release,
         folder: PathBuf,
+        speed: RefCell<Speed>,
         stop: Arc<AtomicBool>,
     },
 }
-impl Job {
-    fn percent(&self) -> Option<u64> {
-        if let Job::Download {
-            release, folder, ..
-        } = self
-        {
-            let n = folder
-                .join("download")
-                .metadata()
-                .map(|f| f.len())
-                .unwrap_or(0);
-            Some(
-                n.saturating_mul(100)
-                    .checked_div(release.bytes)
-                    .unwrap_or(0)
-                    .min(100),
-            )
-        } else {
-            None
+struct Speed {
+    at: Instant,
+    bytes: u64,
+    rate: f64,
+}
+impl Speed {
+    fn sample(&mut self, done: u64, total: u64) -> String {
+        let elapsed = self.at.elapsed().as_secs_f64();
+        if done < self.bytes {
+            self.rate = 0.;
+            self.at = Instant::now();
+            self.bytes = done;
         }
+        if elapsed >= 1. {
+            let next = done.saturating_sub(self.bytes) as f64 / elapsed;
+            self.rate = if self.rate <= 1. || next == 0. {
+                next
+            } else {
+                self.rate * 0.65 + next * 0.35
+            };
+            self.at = Instant::now();
+            self.bytes = done;
+        }
+        if done == total {
+            return "正在合并分段并校验安装包…".into();
+        }
+        let rate = if self.rate < 1. {
+            "连接中…".into()
+        } else {
+            let seconds = ((total - done) as f64 / self.rate).ceil() as u64;
+            let time = if seconds >= 3600 {
+                format!("{} 小时 {} 分", seconds / 3600, (seconds / 60) % 60)
+            } else if seconds >= 60 {
+                format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+            } else {
+                format!("{seconds} 秒")
+            };
+            format!("{}/s   ·   约 {time}", super::space::size(self.rate as u64))
+        };
+        format!("{} / {}    ·    {rate}", size(done), size(total))
     }
+}
+struct Meter {
+    bar: gtk::ProgressBar,
+    caption: Label,
+    pause: Button,
+    details: Label,
 }
 #[derive(Default)]
 struct Channel {
@@ -71,7 +98,7 @@ pub(super) struct Hub {
     refresh_scheduled: Cell<bool>,
     expanded: RefCell<Option<PathBuf>>,
     removing: RefCell<Option<PathBuf>>,
-    meters: RefCell<HashMap<Kind, (gtk::ProgressBar, Label, Button)>>,
+    meters: RefCell<HashMap<Kind, Meter>>,
     badge: RefCell<Option<glib::WeakRef<Label>>>,
 }
 impl Hub {
@@ -91,18 +118,38 @@ impl Hub {
         let mut sum = 0;
         for (kind, channel) in tracks.iter() {
             let Some(job) = &channel.job else { continue };
-            let Some(percent) = job.percent() else {
+            let Job::Download {
+                release,
+                folder,
+                speed,
+                ..
+            } = job
+            else {
                 continue;
             };
+            let done = release.downloaded(folder);
+            let percent = done
+                .saturating_mul(100)
+                .checked_div(release.bytes)
+                .unwrap_or(0)
+                .min(100);
+            let info = speed.borrow_mut().sample(done, release.bytes);
             downloads += 1;
             sum += percent;
-            if let Some((meter, caption, button)) = self.meters.borrow().get(kind) {
+            if let Some(Meter {
+                bar: meter,
+                caption,
+                pause: button,
+                details,
+            }) = self.meters.borrow().get(kind)
+            {
+                details.set_text(&info);
                 meter.set_fraction(percent as f64 / 100.);
                 if percent >= 100 {
                     caption.set_text("校验与解压");
                     button.set_sensitive(false)
                 } else if !button.is_sensitive() {
-                    caption.set_text("正在取消")
+                    caption.set_text("正在暂停")
                 } else {
                     caption.set_text(&format!("{percent}%"))
                 }
@@ -329,6 +376,7 @@ impl Ui {
     fn download(self: &App, kind: Kind) {
         let stop = Arc::new(AtomicBool::new(false));
         let root = self.root.clone();
+        let connections = self.lib.borrow().config.download_connections;
         let (release, folder) = {
             let mut tracks = self.runtimes.tracks.borrow_mut();
             let c = tracks.entry(kind).or_default();
@@ -346,6 +394,11 @@ impl Ui {
             c.job = Some(Job::Download {
                 release: r.clone(),
                 folder: path.clone(),
+                speed: RefCell::new(Speed {
+                    at: Instant::now(),
+                    bytes: r.downloaded(&path),
+                    rate: 0.,
+                }),
                 stop: stop.clone(),
             });
             c.result = None;
@@ -366,9 +419,10 @@ impl Ui {
         glib::spawn_future_local(async move {
             let _hold = hold;
             let label = release.label.clone();
-            let res = gio::spawn_blocking(move || release.install(&root, &folder, &stop))
-                .await
-                .unwrap_or_else(|_| Err("安装任务异常结束。".into()));
+            let res =
+                gio::spawn_blocking(move || release.install(&root, &folder, &stop, connections))
+                    .await
+                    .unwrap_or_else(|_| Err("安装任务异常结束。".into()));
             timer.remove();
             let result = res.map(|_| format!("已安装 {label}"));
             let msg = match &result {
@@ -425,7 +479,7 @@ impl Ui {
         });
         b
     }
-    fn download_progress(self: &App, row: &Row, k: Kind, job: &Job) {
+    fn download_progress(self: &App, row: &Row, card: &Row, k: Kind, job: &Job) {
         let Job::Download { release, stop, .. } = job else {
             return;
         };
@@ -441,7 +495,7 @@ impl Ui {
         let percent = txt("0%", "status");
         percent.set_width_chars(8);
         percent.set_xalign(0.5);
-        let b = action("取消", "");
+        let b = action("暂停", "");
         b.set_sensitive(!stop.load(Ordering::Relaxed));
         let stop = stop.clone();
         b.connect_clicked(move |button| {
@@ -451,10 +505,20 @@ impl Ui {
         row.append(&meter);
         row.append(&percent);
         row.append(&b);
-        self.runtimes
-            .meters
-            .borrow_mut()
-            .insert(k, (meter, percent, b));
+        let details = one("连接中…", "muted");
+        details.set_margin_start(70);
+        details.set_margin_end(12);
+        details.set_margin_bottom(12);
+        card.append(&details);
+        self.runtimes.meters.borrow_mut().insert(
+            k,
+            Meter {
+                bar: meter,
+                caption: percent,
+                pause: b,
+                details,
+            },
+        );
     }
     fn channel_row(self: &App, k: Kind, local: &[Local], defaults: &Choice, tasks: bool) {
         let tracks = self.runtimes.tracks.borrow();
@@ -522,7 +586,7 @@ impl Ui {
                 row.append(&spinner);
                 row.append(&txt("检查中", "small"))
             }
-            Some(job) => self.download_progress(&row, k, job),
+            Some(job) => self.download_progress(&row, &card, k, job),
             None => {
                 let ui = self.clone();
                 let check = action(
@@ -585,6 +649,41 @@ impl Ui {
                         });
                         row.append(&dd)
                     }
+                    let cached = release.downloaded(&release.progress_dir(&self.root));
+                    if cached > 0 {
+                        let cache = h(8);
+                        cache.set_margin_start(70);
+                        cache.set_margin_end(14);
+                        cache.set_margin_bottom(10);
+                        cache.append(&one(
+                            &format!("已下载 {} / {}", size(cached), size(release.bytes)),
+                            "muted",
+                        ));
+                        let clear = action("清除缓存", "flat");
+                        let ui = self.clone();
+                        let version = release.clone();
+                        clear.connect_clicked(move |_| {
+                            if ui
+                                .runtimes
+                                .tracks
+                                .borrow()
+                                .get(&k)
+                                .is_some_and(|c| c.job.is_some())
+                            {
+                                return;
+                            }
+                            if let Err(e) = version.discard(&ui.root) {
+                                ui.notify(&e);
+                                return;
+                            }
+                            if let Some(c) = ui.runtimes.tracks.borrow_mut().get_mut(&k) {
+                                c.result = Some(Ok("下载缓存已清除".into()))
+                            }
+                            ui.runtime_changed()
+                        });
+                        cache.append(&clear);
+                        card.append(&cache)
+                    }
                     if let Some(item) = matching {
                         row.append(&self.default_button(item, defaults));
                     } else if tasks && c.result.as_ref().is_some_and(Result::is_ok) {
@@ -597,7 +696,9 @@ impl Ui {
                         row.append(&go);
                     } else {
                         let install = action(
-                            if external {
+                            if cached > 0 {
+                                "继续下载"
+                            } else if external {
                                 "另装一份"
                             } else {
                                 "下载安装"
@@ -624,7 +725,7 @@ impl Ui {
                 if let Some(Err(e)) = &c.result {
                     let msg = wrapped(
                         e,
-                        if e.contains("取消") {
+                        if e.contains("取消") || e.contains("暂停") {
                             "muted"
                         } else {
                             "error"
@@ -851,6 +952,32 @@ impl Ui {
             let ui = self.clone();
             b.connect_clicked(move |_| ui.select_runtime_section(tab));
             tabs.append(&b)
+        }
+        if section == Section::Catalogue {
+            tabs.append(&space());
+            tabs.append(&txt("每项下载", "muted"));
+            let control = gtk::DropDown::from_strings(&["1 个连接", "2 个连接", "4 个连接"]);
+            control.set_selected(db.config.download_connections as u32);
+            control.set_tooltip_text(Some(
+                "设置每个安装包的最大并行连接数。已开始的任务可暂停后继续以应用新设置。",
+            ));
+            let ui = self.clone();
+            control.connect_selected_notify(move |d| {
+                let Some(&limit) = [Connections::One, Connections::Two, Connections::Four]
+                    .get(d.selected() as usize)
+                else {
+                    return;
+                };
+                let old = ui.lib.borrow().config.download_connections;
+                if old != limit {
+                    if ui.update(|db| db.config.download_connections = limit) {
+                        ui.notify("已保存。正在下载的任务暂停再继续后生效。")
+                    } else {
+                        d.set_selected(old as u32)
+                    }
+                }
+            });
+            tabs.append(&control);
         }
         self.body.append(&tabs);
         let intro = match section {
