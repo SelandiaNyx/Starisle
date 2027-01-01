@@ -42,8 +42,10 @@ STARISLE_HOME="$(mktemp -d)" dbus-run-session -- ./target/release/starisle
 
 发布 Linux x86-64 正式版时，先验证 GitHub Release 的两个安装包和 SHA256SUMS。私有仓库的 SSH 更新通道还需创建独立的 `updates/linux-x86_64/v主.次.修订` 分支，根目录只放与正式发布完全相同的三个文件。每个版本使用单独的无父提交，保留已发布版本。检查时记录提交号，下载后再次匹配。主分支不提交构建产物。
 
+README.md 保持简短，详细用法写在 GUIDE.md。一键安装的入口是主分支 install.sh。保持正式版的 SHA256SUMS、包名、主程序、图标和桌面文件的包内路径兼容。在临时目录用 bash packaging/test-install.sh 验证本地和管道安装。
+
 ## 版本号约定
 
-星屿使用三段版本号。第一段用于大版本换代，第二段用于重要功能更新，第三段用于错误修复。升高任一段时将后续段归零。请同步更新 Cargo.toml、Cargo.lock、README 和对应发布标签。界面从 CARGO_PKG_VERSION 读取启动器版本。
+星屿使用三段版本号。第一段用于大版本换代，第二段用于重要功能更新，第三段用于错误修复。升高任一段时将后续段归零。请同步更新 Cargo.toml、Cargo.lock、README、GUIDE.md 和对应发布标签。界面从 CARGO_PKG_VERSION 读取启动器版本。
 
 游戏名称保留原始目录名、压缩包名或用户编辑的名称。游戏自身的版本单独存放在 game_version，显示时使用 display_title 或 game_heading。游戏版本可为两段、三段或四段，保留作者写的前导零。识别逻辑见 src/game_version.rs 和 src/game_version/unity.rs。请区分游戏、引擎与启动器的版本。
