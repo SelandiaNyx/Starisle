@@ -1,10 +1,12 @@
 [package]
 name = "starisle"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "星屿 · Linux 本地游戏启动器"
 
 [dependencies]
+zeroize = "1"
+crc32fast = "1"
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

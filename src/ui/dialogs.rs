@@ -1,4 +1,5 @@
 use super::*;
+mod password;
 use crate::archive;
 use crate::runtimes::{
     inventory::{self, Local},
@@ -213,7 +214,7 @@ impl Ui {
             (
                 "folder",
                 "批量导入目录",
-                "只看下一级游戏目录和压缩包，每项导入一款游戏",
+                "每个目录或压缩包导入一款，支持共用解压密码",
                 1,
             ),
             (
@@ -225,7 +226,7 @@ impl Ui {
             (
                 "archive",
                 "从压缩包导入",
-                "支持 ZIP、7z 和 RAR，保留原压缩包",
+                "支持 ZIP、7z 和 RAR，加密包会提示输入密码",
                 3,
             ),
             (
@@ -352,8 +353,16 @@ impl Ui {
         body.append(&l);
         progress.present();
         let hold = self.win.application().unwrap().hold();
+        let mut passwords = archive::Passwords::default();
+        password::attach(&mut passwords, &progress, p.is_dir());
         std::thread::spawn(move || {
-            let _ = tx.send(import::scan(&p, &base, &existing, allow_game_dir));
+            let _ = tx.send(import::scan_with(
+                &p,
+                &base,
+                &existing,
+                allow_game_dir,
+                passwords,
+            ));
         });
         let ui = self.clone();
         glib::timeout_add_local(Duration::from_millis(85), move || {
@@ -425,6 +434,7 @@ impl Ui {
         let multiple = groups.iter().filter(|g| g.multiple()).count();
         let packs = groups.iter().filter(|g| g.packed()).count();
         let stage = RefCell::new(pending.stage);
+        let passwords = RefCell::new(pending.passwords);
         let line = h(10);
         line.append(&txt(&format!("{count} 款游戏"), "h2"));
         line.append(&txt(
@@ -728,7 +738,7 @@ impl Ui {
                     return;
                 }
                 parent(b).close();
-                ui.import_selected(chosen);
+                ui.import_selected(chosen, passwords.take());
                 return;
             }
             if ui.finish_import(chosen, &stage) {
@@ -739,7 +749,7 @@ impl Ui {
         });
         w.present();
     }
-    fn import_selected(self: &App, chosen: Vec<Game>) {
+    fn import_selected(self: &App, chosen: Vec<Game>, mut passwords: archive::Passwords) {
         self.busy.set(true);
         let (w, body, foot, _) = window(&self.win, "正在批量导入", 480);
         foot.set_visible(false);
@@ -754,9 +764,11 @@ impl Ui {
         let ui = self.clone();
         let base = self.lib.borrow().config.archives(&self.root);
         let hold = self.win.application().unwrap().hold();
+        password::attach(&mut passwords, &w, true);
         glib::spawn_future_local(async move {
             let _hold = hold;
-            let res = gio::spawn_blocking(move || import::expand(chosen, &base)).await;
+            let res =
+                gio::spawn_blocking(move || import::expand_with(chosen, &base, passwords)).await;
             ui.busy.set(false);
             if !w.is_visible() {
                 return;

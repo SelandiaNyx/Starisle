@@ -1,3 +1,4 @@
+mod encrypted;
 use crate::{import, launch, model::*, services::*};
 use std::fs;
 use std::path::{Path, PathBuf};

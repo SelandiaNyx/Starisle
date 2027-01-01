@@ -1,4 +1,32 @@
 //! ZIP / 7z / RAR read-only libarchive reader. Never delegate path creation to archive entries.
+mod password;
+mod seven;
+pub use password::{Answer, Passwords, Secret};
+
+enum Failure {
+    Password,
+    Seven,
+    Other(String),
+}
+impl From<String> for Failure {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+impl From<&str> for Failure {
+    fn from(value: &str) -> Self {
+        Self::Other(value.to_owned())
+    }
+}
+impl Failure {
+    fn message(self) -> String {
+        match self {
+            Self::Other(s) => s,
+            Self::Password | Self::Seven => "不支持加密的运行环境安装包。".into(),
+        }
+    }
+}
+type ReadResult<T> = Result<T, Failure>;
 use crate::model::{err, Res};
 use libc::{c_char, c_int, c_void, mode_t};
 use std::{
@@ -20,6 +48,8 @@ unsafe extern "C" {
     fn archive_read_support_filter_zstd(a: *mut c_void) -> c_int;
     fn archive_read_support_filter_bzip2(a: *mut c_void) -> c_int;
     fn archive_entry_symlink(e: *mut c_void) -> *const c_char;
+    fn archive_read_add_passphrase(a: *mut c_void, password: *const c_char) -> c_int;
+    fn archive_format(a: *mut c_void) -> c_int;
     fn archive_read_new() -> *mut c_void;
     fn archive_read_support_format_zip(a: *mut c_void) -> c_int;
     fn archive_read_support_format_7zip(a: *mut c_void) -> c_int;
@@ -46,14 +76,24 @@ impl Drop for Reader {
     }
 }
 impl Reader {
-    fn error(&self) -> String {
+    fn error(&self) -> Failure {
         // SAFETY: the reader lives for the entire string copy.
         unsafe {
             let p = archive_error_string(self.0);
             if p.is_null() {
                 "压缩包损坏或格式不支持".into()
             } else {
-                format!("解压失败，{}", CStr::from_ptr(p).to_string_lossy())
+                let msg = CStr::from_ptr(p).to_string_lossy();
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("passphrase") || lower.contains("wrong password") {
+                    Failure::Password
+                } else if (lower.contains("encrypt") && !lower.contains("unencrypted"))
+                    || lower.contains("rar solid archive support unavailable")
+                {
+                    Failure::Seven
+                } else {
+                    Failure::Other(format!("解压失败，{msg}"))
+                }
             }
         }
     }
@@ -87,7 +127,7 @@ fn relative(raw: &str) -> Res<PathBuf> {
     }
     Ok(p.to_owned())
 }
-pub fn extract(file: &Path, base: &Path) -> Res<Staging> {
+fn staging(file: &Path, base: &Path) -> Res<Staging> {
     if !base.is_absolute() {
         return Err("解压目录需要绝对路径。".into());
     }
@@ -106,11 +146,7 @@ pub fn extract(file: &Path, base: &Path) -> Res<Staging> {
         path: dest,
         kept: false,
     };
-    walk(file, Some(&out.path))?;
     Ok(out)
-}
-pub fn entries(file: &Path) -> Res<Vec<(PathBuf, bool)>> {
-    walk(file, None)
 }
 // libarchive decodes file names through the C locale. Use UTF-8 on just
 // this worker, including when called outside a running GTK application.
@@ -148,15 +184,19 @@ impl Drop for Utf8Locale {
         }
     }
 }
-fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
-    unpack(file, dest, false)
-}
 // Runner archives have relative links. Defer creating every link until all writes
 // have finished. The game extraction path still rejects all links.
 pub fn proton(file: &Path, dir: &Path) -> Res<()> {
-    unpack(file, Some(dir), true).map(|_| ())
+    unpack(file, Some(dir), true, None)
+        .map(|_| ())
+        .map_err(Failure::message)
 }
-fn unpack(file: &Path, dest: Option<&Path>, runner: bool) -> Res<Vec<(PathBuf, bool)>> {
+fn unpack(
+    file: &Path,
+    dest: Option<&Path>,
+    runner: bool,
+    password: Option<&Secret>,
+) -> ReadResult<Vec<(PathBuf, bool)>> {
     let max = if runner { 16 } else { 128 } * 1024u64 * 1024 * 1024;
     let mut links: Vec<(PathBuf, PathBuf, bool)> = vec![];
     let mut found = vec![];
@@ -182,6 +222,12 @@ fn unpack(file: &Path, dest: Option<&Path>, runner: bool) -> Res<Vec<(PathBuf, b
         archive_read_support_format_7zip(handle);
         archive_read_support_format_rar(handle);
         archive_read_support_format_rar5(handle);
+        if let Some(secret) = password {
+            // Secret owns a NUL-terminated buffer until the reader has been freed.
+            if archive_read_add_passphrase(handle, secret.bytes().as_ptr().cast()) != 0 {
+                return Err(r.error());
+            }
+        }
         if archive_read_open_filename(handle, name.as_ptr(), 65536) != 0 {
             return Err(r.error());
         }
@@ -259,11 +305,24 @@ fn unpack(file: &Path, dest: Option<&Path>, runner: bool) -> Res<Vec<(PathBuf, b
                 continue;
             }
             if archive_entry_is_encrypted(ent) > 0 {
-                return Err("加密压缩包需要先手动解压".into());
+                if runner {
+                    return Err(Failure::Password);
+                }
+                // Plaintext member names are enough for the preview. Ask only
+                // when a selected archive needs to be expanded.
+                if dest.is_some() {
+                    const FORMAT_ZIP: c_int = 0x50000;
+                    if archive_format(handle) & 0xff0000 != FORMAT_ZIP {
+                        return Err(Failure::Seven);
+                    }
+                    if password.is_none() {
+                        return Err(Failure::Password);
+                    }
+                }
             }
             declared = declared.saturating_add(archive_entry_size(ent).max(0) as u64);
             if declared > max {
-                return Err(format!("解压数据超过 {} GiB 限制。", max >> 30));
+                return Err(format!("解压数据超过 {} GiB 限制。", max >> 30).into());
             }
             let rel: PathBuf = rel
                 .components()
@@ -296,7 +355,7 @@ fn unpack(file: &Path, dest: Option<&Path>, runner: bool) -> Res<Vec<(PathBuf, b
                 }
                 total += n as u64;
                 if total > max {
-                    return Err(format!("解压数据超过 {} GiB 限制。", max >> 30));
+                    return Err(format!("解压数据超过 {} GiB 限制。", max >> 30).into());
                 }
                 f.write_all(&buffer[..n as usize]).map_err(err)?;
             }

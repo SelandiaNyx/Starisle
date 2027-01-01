@@ -43,6 +43,7 @@ impl Group {
 pub struct Pending {
     pub groups: Vec<Group>,
     pub stage: Option<Staging>,
+    pub passwords: archive::Passwords,
     pub skipped: usize,
     pub errors: Vec<String>,
     pub batch: bool,
@@ -204,8 +205,8 @@ pub(crate) fn local_choices(folder: &Path) -> Res<Vec<Game>> {
     }
     Ok(found)
 }
-fn packed_games(file: &Path) -> Res<Vec<Game>> {
-    let entries = archive::entries(file)?;
+fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game>> {
+    let entries = passwords.entries(file)?;
     let mut seen = HashSet::new();
     for (path, _) in &entries {
         seen.insert(path.clone());
@@ -280,11 +281,27 @@ pub fn inspect(
 ) -> Res<Pending> {
     scan(path, base, existing, false)
 }
+#[cfg(test)]
 pub fn scan(
     path: &Path,
     base: &Path,
     existing: &[(PathBuf, Option<(PathBuf, PathBuf)>)],
     allow_game_dir: bool,
+) -> Res<Pending> {
+    scan_with(
+        path,
+        base,
+        existing,
+        allow_game_dir,
+        archive::Passwords::default(),
+    )
+}
+pub fn scan_with(
+    path: &Path,
+    base: &Path,
+    existing: &[(PathBuf, Option<(PathBuf, PathBuf)>)],
+    allow_game_dir: bool,
+    passwords: archive::Passwords,
 ) -> Res<Pending> {
     let p = path.canonicalize().map_err(err)?;
     if p.to_str().is_none() {
@@ -292,6 +309,7 @@ pub fn scan(
     }
     let mut pending = Pending {
         batch: p.is_dir(),
+        passwords,
         ..Pending::default()
     };
     let known: HashSet<&Path> = existing
@@ -316,7 +334,9 @@ pub fn scan(
     }
     if pending.batch {
         let mut count = 0;
-        for item in fs::read_dir(&p).map_err(err)? {
+        let mut sources = fs::read_dir(&p).map_err(err)?.collect::<Vec<_>>();
+        sources.sort_by_key(|entry| entry.as_ref().ok().map(|f| f.file_name()));
+        for item in sources {
             let Ok(item) = item else {
                 pending.skipped += 1;
                 continue;
@@ -340,8 +360,11 @@ pub fn scan(
             let result = if ty.is_dir() {
                 local_choices(&source)
             } else {
-                packed_games(&source)
+                packed_games(&source, &mut pending.passwords)
             };
+            if pending.passwords.cancelled {
+                return Err("已取消导入。".into());
+            }
             match result {
                 Ok(choices) => {
                     count += choices.len();
@@ -363,9 +386,9 @@ pub fn scan(
         if !allow_game_dir && archived.contains(p.as_path()) {
             return Err("这个压缩包已经在游戏库中。".into());
         }
-        let mut choices = packed_games(&p)?;
+        let mut choices = packed_games(&p, &mut pending.passwords)?;
         if !choices.is_empty() {
-            let stage = archive::extract(&p, base)?;
+            let stage = pending.passwords.extract(&p, base)?;
             for g in &mut choices {
                 let rel = &g.origin.as_ref().unwrap().1;
                 if !crate::catalog::safe(&stage.path, rel) {
@@ -416,7 +439,11 @@ pub struct Expanded {
     pub errors: Vec<String>,
 }
 // Called only for directory imports after the user selects the games to keep.
+#[cfg(test)]
 pub fn expand(items: Vec<Game>, base: &Path) -> Expanded {
+    expand_with(items, base, archive::Passwords::default())
+}
+pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwords) -> Expanded {
     let mut result = Expanded {
         games: vec![],
         stages: vec![],
@@ -437,7 +464,14 @@ pub fn expand(items: Vec<Game>, base: &Path) -> Expanded {
         }
     }
     for (file, mut g) in packs {
-        let stage = match archive::extract(&file, base) {
+        let stage = match passwords.extract(&file, base) {
+            Err(_) if passwords.cancelled => {
+                return Expanded {
+                    games: vec![],
+                    stages: vec![],
+                    errors: vec!["已取消导入。".into()],
+                };
+            }
             Ok(s) => s,
             Err(e) => {
                 result.errors.push(format!("{} · {e}", name(&file)));

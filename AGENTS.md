@@ -14,6 +14,10 @@
 
 运行环境的下载和续传见 src/runtimes/transfer.rs。分段缓存以安装包的 SHA-256 区分，位于 runners/ 下对应分支的 .partial-* 目录。请勿在公开报告里附上含临时访问参数的下载地址。
 
+## 加密压缩包
+
+密码对话框在 src/ui/dialogs/password.rs。src/archive/password.rs 的密码只在本次扫描和展开期间使用，禁止将其写入日志、命令行、游戏元数据或配置。src/archive/seven.rs 通过标准输入传密码，从标准输出读取解压数据。文件路径与写入由星屿检查。默认测试依赖 7-Zip，使用模拟数据。额外的 RAR 验证见 src/tests/encrypted.rs。
+
 ## 运行器清理
 
 运行器使用时间记录在 library.json 的 runtime_history 中。仅记录星屿成功创建启动进程后解析到的版本，历史未知时按首次检测时间计算。卸载清单、引用切换和占用统计见 src/runtimes/manage.rs 和 manage/。确认页见 src/ui/runtime_ui/management.rs。测试卸载时同时隔离 HOME、XDG_DATA_HOME 和 STARISLE_HOME，确保测试回收站、运行器和游戏库都属于临时目录。

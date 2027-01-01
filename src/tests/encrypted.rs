@@ -1,0 +1,211 @@
+use super::*;
+use crate::archive::{Answer, Passwords, Secret};
+use std::{io::Write, process::Stdio, sync::Mutex};
+
+fn pack(src: &Path, path: &Path, options: &[&str], key: &str) {
+    let tool = launch::find("7zz")
+        .or_else(|| launch::find("7z"))
+        .expect("7zip required for encrypted fixture tests");
+    let mut child = Command::new(tool)
+        .current_dir(src)
+        .args(["a", "-p", "-sccUTF-8"])
+        .args(options)
+        .arg(path)
+        .args(["Game.exe", "data"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    {
+        let mut input = child.stdin.take().unwrap();
+        writeln!(input, "{key}\n{key}").unwrap();
+    }
+    assert!(child.wait().unwrap().success())
+}
+
+fn fixture(t: &Temp) -> (PathBuf, PathBuf, PathBuf) {
+    let src = t.0.join("original");
+    let packs = t.0.join("games");
+    fs::create_dir_all(src.join("data/empty")).unwrap();
+    fs::create_dir_all(&packs).unwrap();
+    fs::write(src.join("Game.exe"), b"MZ fixture").unwrap();
+    fs::write(src.join("data/中文素材.dat"), b"content").unwrap();
+    fs::write(src.join("data/blank"), b"").unwrap();
+    (src, packs, t.0.join("expand"))
+}
+
+fn script(actions: Vec<(&'static str, bool, Answer)>) -> Passwords {
+    let queue = Mutex::new(actions.into_iter());
+    let mut keys = Passwords::default();
+    keys.listen(move |path, retry| {
+        let Some((name, again, value)) = queue.lock().unwrap().next() else {
+            panic!("Unexpected prompt for {path:?}")
+        };
+        assert_eq!(path.file_name().unwrap(), name);
+        assert_eq!(retry, again);
+        value
+    });
+    keys
+}
+fn key(s: &str) -> Answer {
+    Answer::Use(Secret::new(s).unwrap())
+}
+
+#[test]
+fn zip_wrong_then_correct_and_no_saved_password() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let file = packs.join("甲.zip");
+    let password = " P@ssword X%$! ";
+    pack(&src, &file, &["-mem=AES256"], password);
+    let keys = script(vec![
+        ("甲.zip", false, key("mistaken")),
+        ("甲.zip", true, key(password)),
+    ]);
+    let pending = import::scan_with(&file, &base, &[], true, keys).unwrap();
+    let game = pending.groups[0].choose(None).unwrap();
+    assert_eq!(fs::read(&game.exe).unwrap(), b"MZ fixture");
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    assert!(!serde_json::to_string(&game).unwrap().contains(password));
+    drop(pending);
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+    assert!(file.is_file());
+}
+
+#[test]
+fn batch_keeps_primary_and_remembers_per_archive_header_exceptions() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    for (file, pw, opt) in [
+        ("A.7z", "main", "-mhe=on"),
+        ("B.7z", " 临时 密码 ", "-mhe=on"),
+        ("C.zip", "main", "-mem=ZipCrypto"),
+        ("D.zip", "override", "-mem=AES256"),
+        ("E.7z", "main", "-mhe=off"),
+    ] {
+        pack(&src, &packs.join(file), &[opt], pw)
+    }
+    let keys = script(vec![
+        ("A.7z", false, key("mistake")),
+        ("A.7z", true, key("main")),
+        ("B.7z", true, key(" 临时 密码 ")),
+    ]);
+    let mut scan = import::scan_with(&packs, &base, &[], false, keys).unwrap();
+    assert_eq!(scan.groups.len(), 5, "{:?}", scan.errors);
+    assert!(!base.exists());
+    let selected = scan
+        .groups
+        .iter()
+        .map(|g| g.choose(None).unwrap())
+        .collect();
+    scan.passwords.listen(|file, again| {
+        assert_eq!(file.file_name().unwrap(), "D.zip");
+        assert!(again);
+        key("override")
+    });
+    let result = import::expand_with(selected, &base, scan.passwords);
+    assert_eq!(result.games.len(), 5, "{:?}", result.errors);
+    for g in &result.games {
+        assert_eq!(fs::read(&g.exe).unwrap(), b"MZ fixture");
+        assert!(g.exe.parent().unwrap().join("data/empty").is_dir());
+        assert_eq!(
+            fs::read(g.exe.parent().unwrap().join("data/中文素材.dat")).unwrap(),
+            b"content"
+        );
+    }
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 5);
+    drop(result);
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+}
+
+#[test]
+fn skipping_and_cancelling_preserve_archives_and_clean_attempts() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    for (file, k) in [("A.zip", "common"), ("B.7z", "other"), ("C.zip", "common")] {
+        pack(&src, &packs.join(file), &[], k)
+    }
+    for cancel in [false, true] {
+        let preview = import::inspect(&packs, &base, &[]).unwrap();
+        assert_eq!(preview.groups.len(), 3);
+        let selected = preview
+            .groups
+            .iter()
+            .map(|g| g.choose(None).unwrap())
+            .collect();
+        let keys = script(vec![
+            ("A.zip", false, key("common")),
+            (
+                "B.7z",
+                true,
+                if cancel { Answer::Cancel } else { Answer::Skip },
+            ),
+        ]);
+        let out = import::expand_with(selected, &base, keys);
+        assert_eq!(out.errors.len(), 1);
+        assert_eq!(
+            out.games.len(),
+            if cancel { 0 } else { 2 },
+            "{:?}",
+            out.errors
+        );
+        if !cancel {
+            assert!(out.errors[0].contains("已跳过"));
+        }
+        drop(out);
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&packs).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn invalid_or_unselected_archives_never_need_an_extraction_password() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    pack(&src, &packs.join("A.zip"), &[], "notused");
+    fs::write(packs.join("Broken.zip"), b"invalid").unwrap();
+    let scan = import::scan_with(&packs, &base, &[], false, script(vec![])).unwrap();
+    assert_eq!(scan.groups.len(), 1);
+    assert_eq!(scan.errors.len(), 1);
+    assert!(import::expand_with(vec![], &base, scan.passwords)
+        .games
+        .is_empty());
+    assert!(!base.exists());
+}
+
+// Set STARISLE_RAR_FIXTURES to the extracted .rar samples from libarchive's
+// test_read_format_rar_encryption.c, without the test_read_format_rar prefix.
+#[test]
+#[ignore = "requires upstream RAR test fixtures"]
+fn rar4_and_rar5_headers_and_solid_data() {
+    let base = PathBuf::from(std::env::var_os("STARISLE_RAR_FIXTURES").unwrap());
+    let t = Temp::make();
+    let mut failures = vec![];
+    for name in [
+        "4_solid_encrypted.rar",
+        "5_solid_encrypted.rar",
+        "4_encrypted_filenames.rar",
+        "5_encrypted_filenames.rar",
+    ] {
+        let file = base.join(name);
+        let mut keys = script(vec![
+            (name, false, key("incorrect")),
+            (name, true, key("password")),
+        ]);
+        match keys.entries(&file).and_then(|entries| {
+            assert_eq!(entries.len(), 4);
+            keys.extract(&file, &t.0)
+        }) {
+            Ok(stage) => {
+                for item in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+                    assert_eq!(
+                        fs::read_to_string(stage.path.join(item)).unwrap(),
+                        format!("This is from {item}")
+                    )
+                }
+            }
+            Err(e) => failures.push((name, e)),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
