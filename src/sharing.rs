@@ -56,7 +56,7 @@ pub struct Report {
     pub shared: bool,
     pub plan: Res<Plan>,
 }
-fn journal(base: &Path, g: &Game) -> PathBuf {
+pub(crate) fn journal(base: &Path, g: &Game) -> PathBuf {
     base.join("shares").join(format!("{}.json", g.id))
 }
 pub fn managed(base: &Path, g: &Game) -> bool {
@@ -218,7 +218,7 @@ fn publish(base: &Path, g: &Game, p: &Plan) -> Res<()> {
     let _ = fs::remove_file(tmp);
     result
 }
-fn load(base: &Path, g: &Game) -> Res<Plan> {
+pub(crate) fn load(base: &Path, g: &Game) -> Res<Plan> {
     let path = journal(base, g);
     if path.is_symlink() {
         return Err("恢复清单路径不安全".into());

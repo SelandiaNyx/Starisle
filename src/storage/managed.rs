@@ -4,6 +4,7 @@ use super::*;
 use crate::archive::Staging;
 use std::sync::Arc;
 pub mod bulk;
+pub mod uninstall;
 
 pub fn select(path: &Path, base: &Path, db: &Library) -> Res<Option<Root>> {
     if path.as_os_str().is_empty() {
@@ -544,45 +545,53 @@ impl Removal {
         {
             return Err("目标发生变化，未清理来源。".into());
         }
-        // Isolate the source on its original filesystem. Recheck its identity
-        // after rename, and never remove a replacement at the original path.
-        let parent = src.parent().ok_or("来源无效")?;
-        let private = parent.join(format!(".starisle-clean-{}", Uuid::new_v4()));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&private)
-            .map_err(err)?;
-        let isolated = private.join("source");
-        let result = self.isolate_and_remove(src, &isolated);
-        if result.is_err() && isolated.symlink_metadata().is_ok() {
-            if let Err(e) = sharing::rename(&isolated, src, libc::RENAME_NOREPLACE) {
-                return Err(format!(
-                    "清理中断，剩余原件位于 {} · {e}",
-                    isolated.display()
-                ));
-            }
-        }
-        let _ = fs::remove_dir(&private);
-        result
+        erase_verified(
+            src,
+            self.source.original,
+            self.original.as_ref(),
+            &HashSet::new(),
+        )
     }
-    fn isolate_and_remove(&self, src: &Path, isolated: &Path) -> Res<()> {
-        self.source.check()?;
-        sharing::rename(src, isolated, libc::RENAME_NOREPLACE)?;
-        let mut actual = stamp(isolated)?;
-        actual.changed = self.source.original.changed; // rename updates ctime
-        if actual != self.source.original {
+}
+
+// The reviewed tree is isolated on its own disk. Kept paths and unexpected
+// new files never get swept up by a recursive remove.
+fn erase_verified(
+    src: &Path,
+    original: Stamp,
+    contents: Option<&Snapshot>,
+    keep: &HashSet<PathBuf>,
+) -> Res<()> {
+    let parent = src.parent().ok_or("来源无效")?;
+    let private = parent.join(format!(".starisle-clean-{}", Uuid::new_v4()));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .map_err(err)?;
+    let isolated = private.join("source");
+    let result = (|| {
+        if src.canonicalize().map_err(err)? != src || stamp(src)? != original {
             return Err("来源已替换，未删除。".into());
         }
-        let Some(before) = &self.original else {
-            return fs::remove_file(isolated).map_err(err);
+        sharing::rename(src, &isolated, libc::RENAME_NOREPLACE)?;
+        let mut actual = stamp(&isolated)?;
+        actual.changed = original.changed;
+        if actual != original {
+            return Err("来源已替换，未删除。".into());
+        }
+        let Some(before) = contents else {
+            return fs::remove_file(&isolated).map_err(err);
         };
-        if Snapshot::read(isolated, false)? != *before {
+        if Snapshot::read(&isolated, false)? != *before {
             return Err("原目录内容发生变化，未删除。".into());
         }
         // Only unlink verified entries, deepest first. An unexpected addition
         // will prevent removal of its parent instead of being swept up.
         let mut unlinked = HashSet::new();
         for (rel, was) in before.0.iter().rev() {
+            if keep.contains(rel) {
+                continue;
+            }
             let path = isolated.join(rel);
             if was.mode & libc::S_IFMT == libc::S_IFDIR {
                 fs::remove_dir(path).map_err(err)?;
@@ -598,6 +607,19 @@ impl Removal {
                 fs::remove_file(path).map_err(err)?;
             }
         }
-        fs::remove_dir(isolated).map_err(err)
+        if keep.is_empty() {
+            fs::remove_dir(&isolated).map_err(err)?;
+        }
+        Ok(())
+    })();
+    if isolated.symlink_metadata().is_ok() {
+        if let Err(e) = sharing::rename(&isolated, src, libc::RENAME_NOREPLACE) {
+            return Err(format!(
+                "清理中断，剩余文件位于 {} · {e}",
+                isolated.display()
+            ));
+        }
     }
+    let _ = fs::remove_dir(&private);
+    result
 }

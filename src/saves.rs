@@ -603,3 +603,35 @@ fn save(
     }
     Ok(Some(s.record(key)))
 }
+
+// A custom save location overrides normal backup discovery. During uninstall
+// also protect any saves that remain in the original installation.
+pub(crate) fn removal_sources(
+    root: &Path,
+    g: &Game,
+    settings: &Settings,
+) -> Res<Vec<(PathBuf, Vec<PathBuf>)>> {
+    let mut detected = sources(root, g, settings)?;
+    if g.save_dir.is_some() {
+        let mut original = g.clone();
+        original.save_dir = None;
+        detected.extend(sources(root, &original, settings)?);
+    }
+    Ok(detected
+        .into_iter()
+        .map(|s| {
+            let files = s.files.into_iter().map(|rel| s.dir.join(rel)).collect();
+            (s.dir, files)
+        })
+        .collect())
+}
+
+pub(crate) fn removal_history(root: &Path, g: &Game) -> Res<Vec<Record>> {
+    let (items, damaged) = records(root, g)?;
+    if damaged > 0 {
+        return Err("有损坏的备份记录，请先在存档管理中心核对。".into());
+    }
+    let keys = items.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+    retention::check_selected(root, g, &keys)?;
+    Ok(items)
+}

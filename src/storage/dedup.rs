@@ -16,6 +16,23 @@ mod scan;
 pub use apply::{run, Outcome};
 use layout::Map;
 pub use scan::{analyze, imported};
+// A removal preview cannot assume that shared blocks will be freed.
+pub(crate) fn exclusive_bytes(path: &Path, meta: &fs::Metadata) -> u64 {
+    if !meta.is_file() || meta.nlink() != 1 {
+        return 0;
+    }
+    let allocated = meta.blocks().saturating_mul(512).min(meta.len());
+    if allocated < MIN {
+        return allocated;
+    }
+    let layout = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(err)
+        .and_then(|f| Map::read(&f, meta.len()));
+    allocated.saturating_sub(layout.map_or(0, |m| m.shared(0, meta.len())))
+}
 const MIN: u64 = 4096;
 const BLOCK: u64 = 1 << 20;
 const MAX_RANGE: u64 = 16 << 20;

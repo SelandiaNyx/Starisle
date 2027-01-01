@@ -51,14 +51,30 @@ pub fn prune(
     }
     Ok(remove.len())
 }
-pub fn delete_selected(root: &Path, g: &Game, keys: &[String]) -> Res<usize> {
+fn validate_store(root: &Path, g: &Game, store: &Location) -> Res<()> {
+    let index_dir = index(root, g);
+    if index_dir.is_symlink()
+        || root.join("save-index").is_symlink()
+        || Uuid::parse_str(&g.id).is_err()
+    {
+        return Err("本地索引路径异常。".into());
+    }
+    if (store.token.is_none() && store.dir != root.join("save-backups"))
+        || (store.token.is_some() && !store.dir.ends_with("Starisle-Saves"))
+    {
+        return Err("备份仓库与原始记录不符。".into());
+    }
+    store.check()?;
+    Ok(())
+}
+pub(super) fn check_selected(root: &Path, g: &Game, keys: &[String]) -> Res<()> {
     let mut seen = std::collections::HashSet::new();
     for key in keys {
         if !seen.insert(key) {
             return Err("重复的备份编号。".into());
         }
         let (s, manifest) = load(root, g, key)?;
-        s.location.check()?;
+        validate_store(root, g, &s.location)?;
         if s.dir().try_exists().map_err(err)? {
             s.verify(&manifest)?;
             check_layout(&s.dir(), s.files.len())?
@@ -66,6 +82,10 @@ pub fn delete_selected(root: &Path, g: &Game, keys: &[String]) -> Res<usize> {
             check_pending(&s, &manifest)?;
         }
     }
+    Ok(())
+}
+pub fn delete_selected(root: &Path, g: &Game, keys: &[String]) -> Res<usize> {
+    check_selected(root, g, keys)?;
     for (n, key) in keys.iter().enumerate() {
         remove_snapshot(root, g, key, false)
             .map_err(|e| format!("已删除 {n} 份，其余未完成。{e}"))?;
@@ -124,19 +144,7 @@ fn remove_snapshot(root: &Path, g: &Game, key: &str, automatic: bool) -> Res<()>
         return Err("自动清理不处理手动或恢复前备份。".into());
     }
     let index_dir = index(root, g);
-    if index_dir.is_symlink()
-        || root.join("save-index").is_symlink()
-        || Uuid::parse_str(&g.id).is_err()
-    {
-        return Err("本地索引路径异常。".into());
-    }
-    let store = &s.location;
-    if (store.token.is_none() && store.dir != root.join("save-backups"))
-        || (store.token.is_some() && !store.dir.ends_with("Starisle-Saves"))
-    {
-        return Err("备份仓库与原始记录不符。".into());
-    }
-    store.check()?;
+    validate_store(root, g, &s.location)?;
     let dir = s.dir();
     let parent = dir.parent().ok_or("无效的备份目录。")?;
     let stage = parent.join(format!(".deleting-{}", s.id));

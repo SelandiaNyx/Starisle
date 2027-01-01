@@ -46,6 +46,10 @@
 
 引擎探测见 src/import/engines.rs，组件白名单在 src/catalog.rs。通用扫描、文件布局和内核去重分别在 src/storage/dedup/scan.rs、layout.rs、apply.rs。通用去重保留原路径，不使用占位文件或硬链接。已共享区段、仓库净节省和磁盘实测差值的口径不同。验收时使用临时模拟文件验证重新扫描、单独写入和已变化文件的处理。不要对用户游戏执行测试性写入。
 
+## 游戏移出与删除
+
+界面见 src/ui/uninstall.rs，清单和执行见 src/storage/managed/uninstall.rs。仅删除用户确认的安装版本。保留版本先恢复，删除版本只处理其安装目录和对应 shares 清单。不要在移出流程中删除公共仓库对象。检查已登记路径、硬盘标记、存档和前缀引用，复查后提交游戏库，再清理文件。使用 src/tests/uninstall.rs 内的临时游戏做回归。
+
 ## 构建和验证
 
 ```bash

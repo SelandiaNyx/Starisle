@@ -1297,13 +1297,9 @@ impl Ui {
         body.append(&tabs);
         let (mode, preset, width, height) = display_controls(&game, &screen);
         let shared = crate::sharing::managed(&self.root, &game);
-        let archived_shared = game
-            .previous
-            .iter()
-            .any(|p| crate::sharing::managed(&self.root, p));
         if shared {
             packs.append(&wrapped(
-                "这款游戏正在共享文件。可从独立目录导入新版。原地更新、移动或移出前请先恢复原件。",
+                "这款游戏正在共享文件。可从独立目录导入新版。原地更新、移动前请先恢复原件。直接删除游戏文件无需恢复。",
                 "status",
             ))
         }
@@ -1540,21 +1536,13 @@ impl Ui {
                 });
                 tools.append(&b)
             }
-            let rm = btn("", "移出游戏库", "danger", 0);
-            rm.set_sensitive(
-                !shared
-                    && !archived_shared
-                    && !self.running.borrow().contains(&game.id)
-                    && !self.saves.locked(&game.id),
-            );
-            if shared || archived_shared {
-                rm.set_tooltip_text(Some(
-                    "当前或历史版本正在共享文件，请切换到相应版本并先恢复原件",
-                ))
-            }
-            let g = game.clone();
+            let rm = btn("", "移出或删除…", "danger", 0);
+            rm.set_tooltip_text(Some("移出游戏库，或选择要删除的游戏文件和存档"));
+            let id = game.id.clone();
             let ui = self.clone();
-            rm.connect_clicked(move |b| ui.remove(&parent(b), g.clone()));
+            rm.connect_clicked(move |b| {
+                ui.removal_options(&parent(b), HashSet::from([id.clone()]))
+            });
             foot.append(&rm);
         }
         let b = buttons(
@@ -1705,32 +1693,6 @@ impl Ui {
                 parent(b).close()
             } else {
                 complain(&error, "保存失败，请检查数据目录。")
-            }
-        });
-        w.present();
-    }
-    fn remove(self: &App, dialog: &gtk::Window, game: Game) {
-        let (w, body, foot, _) = window(dialog, "移出游戏库", 454);
-        body.append(&wrapped(
-            &format!(
-                "要将「{}」从游戏库移出吗？游戏文件、存档和前缀目录都会保留。",
-                game.title
-            ),
-            "sub",
-        ));
-        let ok = buttons(&foot, "确认移出");
-        ok.remove_css_class("primary");
-        ok.add_css_class("danger");
-        let ui = self.clone();
-        let dialog = dialog.downgrade();
-        ok.connect_clicked(move |b| {
-            if ui.update(|lib| lib.games.retain(|g| g.id != game.id)) {
-                parent(b).close();
-                if let Some(d) = dialog.upgrade() {
-                    d.close()
-                }
-                ui.render();
-                ui.notify("已从游戏库移出")
             }
         });
         w.present();

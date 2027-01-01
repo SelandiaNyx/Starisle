@@ -2,6 +2,7 @@ mod automatic;
 mod encrypted;
 mod inner;
 mod nested;
+mod uninstall;
 use crate::{import, launch, model::*, services::*};
 use std::fs;
 use std::path::{Path, PathBuf};

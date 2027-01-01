@@ -23,6 +23,7 @@ mod runtime_ui;
 mod save_ui;
 mod space;
 mod tray;
+mod uninstall;
 mod updater;
 mod updates;
 pub use updater::restart_path;
@@ -796,6 +797,14 @@ impl Ui {
         head.append(&txt(name, "h1"));
         head.append(&txt(&games.len().to_string(), "tag"));
         head.append(&space());
+        if !games.is_empty() {
+            let remove = btn("", "批量删除", "", 0);
+            remove.set_tooltip_text(Some("从当前列表选择游戏，可只移出游戏库"));
+            let ui = self.clone();
+            let ids: Vec<_> = games.iter().map(|g| g.id.clone()).collect();
+            remove.connect_clicked(move |_| ui.pick_removals(&ids));
+            head.append(&remove);
+        }
         self.filter_facet(&db, &head);
         if self.tab.get() != 2 {
             let order =

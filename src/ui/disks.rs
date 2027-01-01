@@ -35,6 +35,11 @@ impl Hub {
     pub(super) fn scanning_dedup(&self) -> bool {
         self.progress.borrow().is_some()
     }
+    pub(super) fn removed_games(&self) {
+        self.invalidate_plan();
+        self.orphan.take();
+        self.usage.take();
+    }
     pub(super) fn invalidate_plan(&self) {
         if self.duplicate.take().is_some() {
             self.msg.take();
