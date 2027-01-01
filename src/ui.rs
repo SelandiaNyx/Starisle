@@ -22,6 +22,7 @@ mod insights;
 mod runtime_ui;
 mod save_ui;
 mod space;
+mod stop;
 mod tray;
 mod uninstall;
 mod updater;
@@ -51,6 +52,7 @@ pub struct Ui {
     active: RefCell<String>,
     running: RefCell<HashSet<String>>,
     starting: RefCell<HashSet<String>>,
+    sessions: RefCell<std::collections::HashMap<String, Rc<stop::Active>>>,
     limit: Cell<usize>,
     busy: Cell<bool>,
     storing: Cell<bool>,
@@ -338,6 +340,7 @@ impl Ui {
             active: RefCell::default(),
             running: RefCell::default(),
             starting: RefCell::default(),
+            sessions: RefCell::default(),
             limit: Cell::new(LIMIT),
             busy: Cell::new(false),
             checking: Cell::new(false),
@@ -951,6 +954,8 @@ impl Ui {
             let starting = self.starting.borrow().contains(&g.id);
             let status = if starting {
                 "准备运行环境"
+            } else if self.stopping(&g.id) {
+                "正在停止"
             } else if playing {
                 "正在运行"
             } else if g.last_play > 0 {
@@ -969,23 +974,7 @@ impl Ui {
                 details.push(format!("上次 {}", activity::last(g.last_play)))
             }
             content.append(&one(&details.join("    ·    "), "sub"));
-            let start = btn(
-                "play",
-                if starting {
-                    "启动中"
-                } else if playing {
-                    "运行中"
-                } else {
-                    "启动游戏"
-                },
-                "primary",
-                2,
-            );
-            start.set_sensitive(!playing);
-            let id = g.id.clone();
-            let ui = self.clone();
-            start.connect_clicked(move |_| ui.play(&id));
-            actions.append(&start);
+            actions.append(&self.game_action(g, false));
             let settings = btn("tune", "游戏设置", "", 6);
             let ui = self.clone();
             let g = g.clone();
@@ -1025,23 +1014,6 @@ impl Ui {
                 ui.render()
             }
         });
-        b
-    }
-    fn playbutton(self: &App, g: &Game) -> Button {
-        let active = self.running.borrow().contains(&g.id);
-        let b = tool(
-            if active { "history" } else { "play" },
-            if active {
-                "正在运行"
-            } else {
-                "启动游戏"
-            },
-            1,
-        );
-        b.set_sensitive(!active);
-        let ui = self.clone();
-        let id = g.id.clone();
-        b.connect_clicked(move |_| ui.play(&id));
         b
     }
     fn select(self: &App, b: &Button, g: &Game) {
@@ -1087,7 +1059,7 @@ impl Ui {
         detail.set_hexpand(true);
         self.select(&detail, g);
         meta.append(&detail);
-        meta.append(&self.playbutton(g));
+        meta.append(&self.game_action(g, true));
         meta.append(&self.gear(g));
         card.append(&meta);
         card
@@ -1135,7 +1107,7 @@ impl Ui {
         r.set_width_request(85);
         box_.append(&r);
         box_.append(&self.favorite(g));
-        box_.append(&self.playbutton(g));
+        box_.append(&self.game_action(g, true));
         box_.append(&self.gear(g));
         row
     }
@@ -1150,6 +1122,10 @@ impl Ui {
         let Some(game) = self.lib.borrow().games.iter().find(|g| g.id == id).cloned() else {
             return;
         };
+        if self.prefix_stopping(&game) {
+            self.notify("正在停止使用同一前缀的游戏，请稍后启动。");
+            return;
+        }
         self.running.borrow_mut().insert(game.id.clone());
         self.starting.borrow_mut().insert(game.id.clone());
         self.active.replace(id.into());
@@ -1189,7 +1165,18 @@ impl Ui {
             }
         });
     }
-    fn monitor(self: &App, game: Game, mut child: std::process::Child, lease: services::Prepared) {
+    fn monitor(
+        self: &App,
+        game: Game,
+        mut child: std::process::Child,
+        mut lease: services::Prepared,
+    ) {
+        if let Some(control) = lease.control.take() {
+            self.sessions.borrow_mut().insert(
+                game.id.clone(),
+                Rc::new(stop::Active::new(&self.root, &game, control)),
+            );
+        }
         let id = &game.id;
         let then = Instant::now();
         let actual = self
@@ -1218,11 +1205,19 @@ impl Ui {
         glib::timeout_add_local(Duration::from_millis(550), move || {
             let _keep = &lease;
             let status = child.try_wait();
+            if matches!(status, Ok(None)) {
+                ui.check_stop_timeout(&game.id);
+            }
+            let stopped = ui
+                .sessions
+                .borrow()
+                .get(&game.id)
+                .is_some_and(|s| s.requested());
             let success = matches!(&status,Ok(Some(code)) if code.success());
             match status {
                 Ok(None) => {
                     let elapsed = then.elapsed().as_secs();
-                    if elapsed >= next_save {
+                    if elapsed >= next_save && !ui.stopping(&game.id) {
                         next_save = elapsed + 15 * 60;
                         ui.auto_save(&game, crate::saves::Reason::Timed);
                     }
@@ -1237,7 +1232,7 @@ impl Ui {
                     }
                     return glib::ControlFlow::Continue;
                 }
-                Ok(Some(s)) if s.success() => {}
+                Ok(Some(s)) if s.success() || stopped => {}
                 _ => ui.launch_problem(
                     &game,
                     &format!(
@@ -1247,12 +1242,13 @@ impl Ui {
                 ),
             }
             ui.running.borrow_mut().remove(&game.id);
+            ui.sessions.borrow_mut().remove(&game.id);
             let last_good = ui
                 .runtimes
                 .live
                 .borrow_mut()
                 .remove(&game.id)
-                .filter(|c| success && c.available());
+                .filter(|c| !stopped && success && c.available());
             ui.update(|db| {
                 if let Some(g) = db.games.iter_mut().find(|g| g.id == game.id) {
                     if g.exe == game.exe && last_good.is_some() {
@@ -1263,6 +1259,9 @@ impl Ui {
             });
             ui.auto_save(&game, crate::saves::Reason::Exit);
             ui.render();
+            if stopped {
+                ui.notify(&format!("已停止「{}」", game.display_title()));
+            }
             glib::ControlFlow::Break
         });
     }

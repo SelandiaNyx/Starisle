@@ -8,6 +8,10 @@
 
 使用共享功能后，零字节占位文件可能是正常状态。先查看 shares/ 下对应 ID 的清单、组件对象与挂载情况。恢复请使用界面中的「恢复原件」。历史版本保留各自的 ID。沿用的旧前缀可能由多个版本共用。
 
+## 排查停止游戏
+
+界面和会话校验见 src/ui/stop.rs。每次启动的独立子进程管理、私有控制通道和 pidfd 校验见 src/launch/session.rs。禁止按全局进程名或前缀批量结束游戏。共用前缀中，检查启动程序是否已退出、进程树中是否仅剩 Wine 服务。时长结算和退出备份在 src/ui.rs 的 monitor 内完成。隔离测试见 tests/session.rs。运行器测试可将 STARISLE_TEST_BINARY 指向当前构建的星屿绝对路径，以同时验证真实会话管理和强制结束。
+
 ## 排查存档问题
 
 存档管理入口在 src/ui/save_ui.rs。识别逻辑见 src/saves/detect.rs，备份写入和历史索引见 src/saves.rs，恢复和失败回滚见 src/saves/restore.rs，自动清理和勾选删除见 src/saves/retention.rs。核对游戏编号、save_dir、library.json 中的 saves 配置、save-index 下的本地清单以及备份盘上的位置标记。用户存档、清单和备份仓库均属于私有数据。测试请使用临时目录中的模拟存档。

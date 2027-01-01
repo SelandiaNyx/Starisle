@@ -27,6 +27,7 @@ pub struct Prepared {
     pub entry: PathBuf,
     pub mounts: Vec<(PathBuf, PathBuf)>,
     pub cwd: PathBuf,
+    pub control: Option<std::os::unix::net::UnixStream>,
     // Keep session-only configuration alive until the child exits.
     pub _lease: Option<Box<dyn Send>>,
 }
@@ -60,6 +61,7 @@ impl SharedStorage for Local {
             entry: game.exe.clone(),
             mounts: c.paths.clone(),
             cwd,
+            control: None,
             _lease: None,
         })
     }

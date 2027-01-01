@@ -1,3 +1,4 @@
+pub mod session;
 use crate::{model::*, services::*};
 use std::{
     env, fs,
@@ -215,7 +216,7 @@ pub fn start(
         }
     }
     let wine = wine.to_path_buf();
-    let mut cmd = crate::display::wrap(cmd, g, root, &mut view)?;
+    let cmd = crate::display::wrap(cmd, g, root, &mut view)?;
     if g.runner == Runner::Wine {
         let last = log_path(root, g).with_extension("mounted");
         if !view.mounts.is_empty() || last.exists() {
@@ -227,11 +228,8 @@ pub fn start(
             }
         }
     }
-    let child = cmd
-        .stdout(Stdio::from(f.try_clone().map_err(err)?))
-        .stderr(Stdio::from(f))
-        .spawn()
-        .map_err(|e| format!("无法启动 {}，{e}", g.title))?;
+    let child =
+        session::spawn(cmd, g, f, &mut view).map_err(|e| format!("无法启动 {}，{e}", g.title))?;
     Ok((child, view))
 }
 
@@ -328,6 +326,37 @@ mod runtime_smoke {
             assert!(fs::metadata(&g.exe).unwrap().len() > 0);
             assert_eq!(fs::read(&pkg).unwrap(), doc);
             assert!(fs::read_to_string(&old).unwrap().contains("1.5.0"));
+
+            if env::var_os("STARISLE_TEST_BINARY").is_some() {
+                use std::time::{Duration, Instant};
+                let ready = format!("ready-{}.txt", g.id);
+                fs::write(
+                    dir.join("hang.cmd"),
+                    format!("@echo off\r\necho ready > {ready}\r\n:loop\r\ngoto loop\r\n"),
+                )
+                .unwrap();
+                g.args = "/d /c hang.cmd".into();
+                let (mut hung, view) = start(
+                    &g,
+                    &Config::default(),
+                    &root,
+                    &crate::catalog::Vault(root.clone()),
+                    &Local,
+                )
+                .unwrap();
+                let started = Instant::now();
+                while !dir.join(&ready).exists() {
+                    assert!(hung.try_wait().unwrap().is_none() && started.elapsed().as_secs() < 20);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                let stop = Instant::now();
+                session::request(view.control.as_ref().unwrap(), true, false).unwrap();
+                while hung.try_wait().unwrap().is_none() {
+                    assert!(stop.elapsed().as_secs() < 12);
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                println!("{r:?} stop verified in {:?}", stop.elapsed());
+            }
         }
     }
 }

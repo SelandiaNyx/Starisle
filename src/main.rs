@@ -18,6 +18,9 @@ mod ui;
 mod upgrade;
 use gtk::{gio, glib, prelude::*};
 fn main() -> glib::ExitCode {
+    if let Some(code) = launch::session::supervise() {
+        return glib::ExitCode::from(code);
+    }
     if let Some(ok) = storage::data::command() {
         return if ok {
             glib::ExitCode::SUCCESS

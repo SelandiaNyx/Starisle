@@ -107,3 +107,5 @@ checkbutton.snapshot check{margin-right:9px;}
 .disk-block switch{background:#364457;border:0;min-width:40px;}
 .disk-block switch:checked{background:#44bda6;}
 .disk-block switch slider{background:#eef7fb;border:none;min-width:18px;min-height:18px;}
+button.stop-icon{padding:6px;background:#432331;color:#ff9bae;border-color:transparent;}
+button.stop-icon:hover{background:#633141;}
