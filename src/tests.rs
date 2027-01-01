@@ -1,4 +1,5 @@
 mod encrypted;
+mod nested;
 use crate::{import, launch, model::*, services::*};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -632,7 +633,7 @@ fn readonly_report() {
 }
 
 #[test]
-fn one_folder_one_choice_no_recursion_or_default_for_multiple_launchers() {
+fn direct_launchers_take_priority_and_require_explicit_choice() {
     let Temp(ref root) = Temp::make();
     let dir = root.join("28games");
     let base = root.join("dest");

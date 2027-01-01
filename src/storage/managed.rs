@@ -149,7 +149,7 @@ impl Source {
             unpacked: None,
         }))
     }
-    fn check(&self) -> Res<()> {
+    pub(crate) fn check(&self) -> Res<()> {
         if self.path.canonicalize().ok().as_ref() != Some(&self.path)
             || stamp(&self.path).ok() != Some(self.original)
         {
@@ -357,75 +357,100 @@ impl Placement {
         {
             return Err("存放目录位于本批将移动的游戏中，请改选独立目录。".into());
         }
+        let mut packages = BTreeMap::<PathBuf, Vec<&mut Game>>::new();
         for game in items {
+            if let Some((file, _)) = &game.origin {
+                packages.entry(file.clone()).or_default().push(game);
+                continue;
+            }
             let Some(src) = game.incoming.take() else {
                 if db.config.game_dir.is_some() {
                     return Err("游戏存放目录已更改，请重新扫描。".into());
                 }
-                if let Some(stage) = plan.staged.iter().find(|s| game.exe.starts_with(&s.path)) {
-                    game.install_dir = Some(stage.path.clone());
-                }
                 continue;
             };
-            let target = src.target();
-            target.check()?;
-            db.config.check_game_disk(&target.path)?;
+            src.target.check()?;
+            db.config.check_game_disk(&src.target.path)?;
             src.check()?;
             validate_source(base, db, &src, None)?;
-            if !game.exe.is_file() || game.exe.is_symlink() {
-                return Err("启动程序不存在或为链接。".into());
-            }
-            if src.unpacked.is_none()
-                && (game.exe.parent() != Some(&src.path) || game.origin.is_some())
+            if src.unpacked.is_some()
+                || bulk::folder(game)? != src.path
+                || !catalog::safe(&src.path, game.exe.strip_prefix(&src.path).map_err(err)?)
             {
                 return Err("请重新选择要移动的游戏目录。".into());
             }
-            if src.unpacked.is_none() && src.in_place() {
-                continue;
-            }
-            let dest = vacant(&target.path, &src, None)?;
-            let (original, installed) = if let Some(before) = &src.unpacked {
-                let stage = plan
-                    .staged
-                    .iter_mut()
-                    .find(|s| game.exe.starts_with(&s.path))
-                    .ok_or("找不到原解压目录。")?;
-                let (pack, rel) = game.origin.as_ref().ok_or("压缩包来源无效。")?;
-                if pack != &src.path
-                    || stage.path.join(rel) != game.exe
-                    || !stage.current()
-                    || !catalog::safe(&stage.path, rel)
-                    || Snapshot::read(&stage.path, false)? != **before
-                {
-                    return Err("解压结果已变化，请重新导入。".into());
-                }
-                sharing::rename(&stage.path, &dest, libc::RENAME_NOREPLACE)?;
-                let old = std::mem::replace(&mut stage.path, dest.clone());
-                repath(game, &old, &dest);
-                // A future download with this filename is a new candidate.
-                game.origin = None;
-                game.install_dir = Some(dest.clone());
-                (None, (**before).clone())
-            } else {
+            if !src.in_place() {
+                let dest = vacant(&src.target.path, &src, None)?;
                 plan.copy_folder(game, src, dest)?;
-                continue;
-            };
-            sync(&target.path)?;
-            src.check()?;
-            if !game.exe.is_file() {
-                return Err("未找到复制后的启动文件。".into());
             }
-            plan.removals.push(Removal {
-                source: src,
-                original,
-                dest,
-                installed,
-            });
+        }
+        for (_, games) in packages {
+            plan.place_package(base, db, games)?;
         }
         for job in &plan.removals {
             job.source.target.check()?;
         }
         Ok(plan)
+    }
+    fn place_package(&mut self, base: &Path, db: &Library, mut games: Vec<&mut Game>) -> Res<()> {
+        let complete = import::check_package(games.iter().map(|g| &**g))?;
+        let stage = self
+            .staged
+            .iter_mut()
+            .find(|s| games[0].exe.starts_with(&s.path))
+            .ok_or("找不到原解压目录。")?;
+        if !stage.current()
+            || games.iter().any(|g| {
+                let rel = &g.origin.as_ref().unwrap().1;
+                stage.path.join(rel) != g.exe || !catalog::safe(&stage.path, rel)
+            })
+        {
+            return Err("解压结果已变化，请重新导入。".into());
+        }
+        let old = stage.path.clone();
+        if let Some(src) = games[0].incoming.take() {
+            src.target.check()?;
+            db.config.check_game_disk(&src.target.path)?;
+            src.check()?;
+            validate_source(base, db, &src, None)?;
+            let before = src.unpacked.as_ref().ok_or("压缩包未校验。")?;
+            if stage.path.parent() != Some(&src.target.path)
+                || Snapshot::read(&stage.path, false)? != **before
+            {
+                return Err("解压结果已变化，请重新导入。".into());
+            }
+            let dest = vacant(&src.target.path, &src, None)?;
+            sharing::rename(&old, &dest, libc::RENAME_NOREPLACE)?;
+            stage.path = dest.clone();
+            sync(&src.target.path)?;
+            src.check()?;
+            if complete {
+                self.removals.push(Removal {
+                    installed: (**before).clone(),
+                    source: src,
+                    original: None,
+                    dest,
+                });
+            }
+        } else if db.config.game_dir.is_some() {
+            return Err("游戏存放目录已更改，请重新扫描。".into());
+        }
+        for g in games {
+            if old != stage.path {
+                repath(g, &old, &stage.path);
+                g.origin = None;
+                g.incoming = None;
+            }
+            g.install_dir = Some(
+                g.package_member
+                    .as_ref()
+                    .map_or_else(|| stage.path.clone(), |(dir, _)| stage.path.join(dir)),
+            );
+            if !g.exe.is_file() {
+                return Err("未找到解压后的启动文件。".into());
+            }
+        }
+        Ok(())
     }
     fn copy_folder(&mut self, game: &mut Game, src: Source, dest: PathBuf) -> Res<()> {
         let original = Snapshot::read(&src.path, false)?;

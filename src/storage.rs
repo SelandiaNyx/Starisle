@@ -120,10 +120,14 @@ impl Root {
                 .iter()
                 .flat_map(|g| std::iter::once(g).chain(&g.previous))
                 .flat_map(|g| {
-                    [g.exe.parent(), g.origin.as_ref().map(|(p, _)| p.as_path())]
-                        .into_iter()
-                        .flatten()
-                        .chain(g.past_dirs.iter().map(PathBuf::as_path))
+                    [
+                        g.exe.parent(),
+                        g.install_dir.as_deref(),
+                        g.origin.as_ref().map(|(p, _)| p.as_path()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .chain(g.past_dirs.iter().map(PathBuf::as_path))
                 })
                 .collect();
             for e in fs::read_dir(&self.path).map_err(err)? {
@@ -133,7 +137,9 @@ impl Root {
                     continue;
                 }
                 let ty = e.file_type().map_err(err)?;
-                if (ty.is_dir() && import::local_choices(&path).is_ok_and(|v| !v.is_empty()))
+                if (ty.is_dir()
+                    && import::local_choices(&path)
+                        .is_ok_and(|v| v.iter().any(|g| !import::known_game(g, &path, &known))))
                     || (ty.is_file() && import::is_pack(&path))
                 {
                     new.push(path)
@@ -207,7 +213,7 @@ pub fn measure(base: &Path, db: &Library) -> Usage {
             g.id.clone(),
             db.config
                 .check_game_disk(&g.exe)
-                .and_then(|_| g.exe.parent().ok_or("无效路径".to_owned()).and_then(bytes)),
+                .and_then(|_| managed::bulk::folder(g).and_then(bytes)),
         );
     }
     for (folder, name) in [

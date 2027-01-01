@@ -275,7 +275,7 @@ impl Ui {
     }
     fn move_dialog(self: &App, g: &Game) {
         let (w, body, foot, error) = window(&self.win, "迁移游戏", 550);
-        let old = g.exe.parent().unwrap_or(Path::new(""));
+        let old = crate::storage::managed::bulk::folder(g).unwrap_or(Path::new(""));
         let targets = self
             .lib
             .borrow()
@@ -296,7 +296,7 @@ impl Ui {
         let dest =
             gtk::DropDown::from_strings(&names.iter().map(String::as_str).collect::<Vec<_>>());
         body.append(&dest);
-        body.append(&wrapped("将复制启动程序所在的整个目录，包括子目录。校验通过后切换路径，保留游戏设置、历史备份和游玩记录。请先关闭游戏和外部同步程序。","sub"));
+        body.append(&wrapped("将复制上方的完整源目录，包括启动程序和外层资源。校验通过后切换路径，保留游戏设置、历史备份和游玩记录。请先关闭游戏和外部同步程序。","sub"));
         if crate::sharing::managed(&self.root, g) {
             body.append(&wrapped(
                 "这款游戏将先恢复共享原件。请确保原盘空间充足，迁移结束后可重新共享。",

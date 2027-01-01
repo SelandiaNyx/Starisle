@@ -1,6 +1,6 @@
 [package]
 name = "starisle"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 description = "星屿 · Linux 本地游戏启动器"
 

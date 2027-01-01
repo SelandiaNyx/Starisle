@@ -27,10 +27,17 @@ fn legacy_name(dir: &Path) -> Option<&str> {
     let (stem, suffix) = dir.file_name()?.to_str()?.rsplit_once('-')?;
     (suffix.len() == 32 && Uuid::parse_str(suffix).is_ok() && !stem.is_empty()).then_some(stem)
 }
-fn folder(g: &Game) -> Res<&Path> {
+pub(crate) fn folder(g: &Game) -> Res<&Path> {
     let dir = g.exe.parent().ok_or("启动路径无效")?;
     if let Some(root) = g.install_dir.as_deref() {
-        if root == dir || Some(root) == dir.parent() {
+        if root.is_absolute()
+            && g.exe.strip_prefix(root).is_ok_and(|rel| {
+                (1..=import::DEPTH).contains(&rel.components().count())
+                    && rel
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)))
+            })
+        {
             return Ok(root);
         }
         return Err("安装目录与启动路径不一致，请先检查游戏设置。".into());

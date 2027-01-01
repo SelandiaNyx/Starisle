@@ -109,7 +109,7 @@ pub struct Moved {
 impl Moved {
     // Only after library.json points to a verified new copy and the user opted in.
     pub fn trash(self) -> Res<()> {
-        let dest = self.game.exe.parent().ok_or("目标无效")?;
+        let dest = managed::bulk::folder(&self.game)?;
         if tree(dest, true)? != self.before || tree(&self.source, true)? != self.before {
             return Err("文件发生变化，原目录仍保留。".into());
         }
@@ -129,7 +129,8 @@ pub fn prepare(base: &Path, db: &Library, id: &str, to: &Root) -> Res<Moved> {
         .find(|g| g.id == id)
         .cloned()
         .ok_or("找不到游戏")?;
-    let old = g.exe.parent().ok_or("目录无效")?.to_owned();
+    let launcher_dir = g.exe.parent().ok_or("目录无效")?.to_owned();
+    let old = managed::bulk::folder(&g)?.to_owned();
     let name = old.file_name().ok_or("不能移动磁盘根目录")?;
     let dest = to.path.join(name);
     let all = || {
@@ -139,6 +140,7 @@ pub fn prepare(base: &Path, db: &Library, id: &str, to: &Root) -> Res<Moved> {
     };
     if !g.exe.is_file()
         || g.exe.is_symlink()
+        || !catalog::safe(&old, g.exe.strip_prefix(&old).map_err(err)?)
         || old.canonicalize().map_err(err)? != old
         || base.starts_with(&old)
         || (old.starts_with(base) && !old.starts_with(base.join("imports")))
@@ -159,6 +161,10 @@ pub fn prepare(base: &Path, db: &Library, id: &str, to: &Root) -> Res<Moved> {
                     .exe
                     .parent()
                     .is_some_and(|d| overlaps(&old, d) || overlaps(&dest, d))
+                    || other
+                        .install_dir
+                        .as_ref()
+                        .is_some_and(|d| overlaps(&old, d) || overlaps(&dest, d))
                     || [&other.proton, &other.wine, &other.umu]
                         .iter()
                         .any(|p| Path::new(p).starts_with(&old))
@@ -187,8 +193,10 @@ pub fn prepare(base: &Path, db: &Library, id: &str, to: &Root) -> Res<Moved> {
     if !g.exe.is_file() {
         return Err("目标启动文件不可用，原游戏仍然保留。".into());
     }
-    g.past_dirs.retain(|d| d != &dest);
-    g.past_dirs.push(old.clone());
+    g.install_dir = Some(dest);
+    g.past_dirs
+        .retain(|d| Some(d.as_path()) != g.exe.parent() && d != &launcher_dir);
+    g.past_dirs.push(launcher_dir);
     Ok(Moved {
         game: g,
         source: old,

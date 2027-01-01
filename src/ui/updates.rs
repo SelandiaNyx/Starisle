@@ -340,21 +340,26 @@ impl Ui {
     ) {
         let db = self.lib.borrow();
         let mut dirs = HashSet::new();
-        let mut packs = HashSet::new();
+        let mut packs = std::collections::HashMap::<_, Vec<&Game>>::new();
         for g in &db.games {
             for p in std::iter::once(g).chain(&g.previous) {
                 dirs.insert(p.exe.parent());
             }
             if !updates.iter().any(|(_, id, _)| id == &g.id) {
                 if let Some((p, _)) = &g.origin {
-                    packs.insert(p);
+                    packs.entry(p).or_default().push(g);
                 }
             }
         }
         for g in &items {
             if !g.exe.is_file()
                 || !dirs.insert(g.exe.parent())
-                || g.origin.as_ref().is_some_and(|(p, _)| !packs.insert(p))
+                || g.origin.as_ref().is_some_and(|(p, _)| {
+                    let others = packs.entry(p).or_default();
+                    let duplicate = others.iter().any(|other| g.same_package(other));
+                    others.push(g);
+                    duplicate
+                })
             {
                 self.problem("无法导入","启动文件不存在，或该游戏目录、压缩包已入库。请使用独立目录更新，历史版本可在游戏设置中切换。");
                 return;

@@ -89,7 +89,10 @@ pub struct Game {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previous: Vec<Game>,
     pub origin: Option<(PathBuf, PathBuf)>,
-    // The extraction root can be one level above the launcher.
+    // Relative subdirectory and number of titles previewed in a split archive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package_member: Option<(PathBuf, usize)>,
+    // Preserve the whole game through moves, including outer data directories.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install_dir: Option<PathBuf>,
     // Only a live import can authorize removing a source. Never deserialize this.
@@ -109,10 +112,12 @@ impl Game {
             ..Default::default()
         }
     }
+    pub fn same_package(&self, other: &Self) -> bool {
+        matches!((&self.origin,&other.origin),(Some((a,_)),Some((b,_))) if a==b)
+            && !matches!((&self.package_member, &other.package_member), (Some((a,_)),Some((b,_))) if a != b)
+    }
     pub fn same(&self, other: &Self) -> bool {
-        self.exe == other.exe
-            || self.exe.parent() == other.exe.parent()
-            || matches!((&self.origin,&other.origin),(Some((a,_)),Some((b,_))) if a==b)
+        self.exe == other.exe || self.exe.parent() == other.exe.parent() || self.same_package(other)
     }
 }
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

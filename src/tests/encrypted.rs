@@ -3,6 +3,9 @@ use crate::archive::{Answer, Passwords, Secret};
 use std::{io::Write, process::Stdio, sync::Mutex};
 
 fn pack(src: &Path, path: &Path, options: &[&str], key: &str) {
+    pack_files(src, path, options, key, &["Game.exe", "data"]);
+}
+fn pack_files(src: &Path, path: &Path, options: &[&str], key: &str, files: &[&str]) {
     let tool = launch::find("7zz")
         .or_else(|| launch::find("7z"))
         .expect("7zip required for encrypted fixture tests");
@@ -11,7 +14,7 @@ fn pack(src: &Path, path: &Path, options: &[&str], key: &str) {
         .args(["a", "-p", "-sccUTF-8"])
         .args(options)
         .arg(path)
-        .args(["Game.exe", "data"])
+        .args(files)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()
@@ -256,4 +259,35 @@ fn managed_batch_only_removes_successfully_imported_archives() {
             b"content"
         );
     }
+}
+
+#[test]
+fn encrypted_collection_prompts_once_and_extracts_once() {
+    let t = Temp::make();
+    let dir = t.0.join("library");
+    let source = t.0.join("input");
+    fs::create_dir_all(&dir).unwrap();
+    win_game(&source, "合集/一");
+    win_game(&source, "合集/二");
+    let key_text = "test collection password";
+    pack_files(
+        &source,
+        &dir.join("集合.7z"),
+        &["-mhe=on"],
+        key_text,
+        &["合集"],
+    );
+    let keys = script(vec![("集合.7z", false, key(key_text))]);
+    let base = t.0.join("games");
+    let mut p = import::scan_with(&dir, &base, &[], false, keys, None).unwrap();
+    p.split(&[0].into()).unwrap();
+    let games = p.groups.iter().map(|g| g.choose(None).unwrap()).collect();
+    let out = import::expand_with(games, &base, p.passwords);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.stages.len(), 1);
+    assert_eq!(out.games.len(), 2);
+    assert!(out.games.iter().all(|g| g.exe.is_file()));
+    assert!(!serde_json::to_string(&out.games)
+        .unwrap()
+        .contains(key_text));
 }

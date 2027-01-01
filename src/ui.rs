@@ -887,13 +887,7 @@ impl Ui {
         let row = h(16);
         row.set_homogeneous(true);
         for (i, (name, title, detail, c, cl)) in [
-            (
-                "folder",
-                "批量导入目录",
-                "识别下一级目录和压缩包",
-                1,
-                "tile",
-            ),
+            ("folder", "批量导入目录", "识别多层目录和压缩包", 1, "tile"),
             ("file", "选择启动文件", "添加 EXE 或本地程序", 4, "blue"),
             ("archive", "导入压缩包", "支持 ZIP、7z、RAR", 3, "purple"),
         ]

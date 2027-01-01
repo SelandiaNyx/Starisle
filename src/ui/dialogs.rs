@@ -1,4 +1,5 @@
 use super::*;
+mod collections;
 mod password;
 use crate::runtimes::{
     inventory::{self, Local},
@@ -16,12 +17,18 @@ enum ImportLocation {
 }
 
 pub(super) fn import_notice(body: &Row, games: &[Game]) {
+    if games.iter().any(|g| g.package_member.is_some()) {
+        body.append(&wrapped(
+            "合集会完整解压到同一位置。只选部分游戏时保留原包。",
+            "status",
+        ));
+    }
     let mut targets = games
         .iter()
         .map(|g| g.incoming.as_ref().map(|s| s.target()));
     let first = targets.next().flatten();
     if targets.any(|v| v != first) {
-        body.append(&wrapped("本批游戏按各自选择的位置存放。指定了目录的游戏入库后，将删除原压缩包或移动整个源文件夹。","status"));
+        body.append(&wrapped("本批游戏按各自选择的位置存放。指定了目录的游戏入库后，将删除完整导入的原压缩包或移动整个源文件夹。","status"));
         return;
     }
     let Some(target) = first else {
@@ -31,7 +38,7 @@ pub(super) fn import_notice(body: &Row, games: &[Game]) {
     let dest = target.path.display();
     let message = match game.and_then(|g|g.incoming.as_ref().map(|s| (&s.path, g.origin.is_some()))) {
         Some((src, true)) => format!(
-            "解压到 {dest}\n入库成功后将删除原压缩包 {}", src.display()
+            "解压到 {dest}\n入库成功后将删除完整导入的原压缩包 {}", src.display()
         ),
         Some((src, false)) if src.starts_with(&target.path) => {
             "游戏已在存放目录内，将直接入库。".to_owned()
@@ -41,7 +48,7 @@ pub(super) fn import_notice(body: &Row, games: &[Game]) {
             src.display()
         ),
         None => format!(
-            "游戏存放目录    {dest}\n入库成功后将删除所选原压缩包，并移动所选游戏的整个文件夹。已在目录内的游戏就地添加。"
+            "游戏存放目录    {dest}\n入库成功后将删除完整导入的原压缩包，并移动所选游戏的整个文件夹。已在目录内的游戏就地添加。"
         ),
     };
     let label = wrapped(&message, "status");
@@ -310,7 +317,7 @@ impl Ui {
             (
                 "folder",
                 "批量导入目录",
-                "每个目录或压缩包导入一款，支持共用解压密码",
+                "扫描各游戏目录和压缩包的前三层，可拆分合集",
                 1,
             ),
             (
@@ -328,7 +335,7 @@ impl Ui {
             (
                 "history",
                 "导入单个目录或更新游戏",
-                "选择新版文件夹，匹配后确认保留哪些数据",
+                "自动查找前三层的启动文件，可识别合集或更新",
                 1,
             ),
         ]
@@ -454,12 +461,14 @@ impl Ui {
             .iter()
             .flat_map(|g| std::iter::once(g).chain(&g.previous))
             .flat_map(|g| {
-                std::iter::once((g.exe.clone(), g.origin.clone())).chain(
-                    g.past_dirs
-                        .iter()
-                        .filter(|_| !allow_game_dir)
-                        .map(|p| (p.join(".previous-copy"), None)),
-                )
+                std::iter::once((g.exe.clone(), g.origin.clone()))
+                    .chain(g.install_dir.iter().map(|p| (p.join(".installed"), None)))
+                    .chain(
+                        g.past_dirs
+                            .iter()
+                            .filter(|_| !allow_game_dir)
+                            .map(|p| (p.join(".previous-copy"), None)),
+                    )
             })
             .collect::<Vec<_>>();
         let base = target.as_ref().map_or_else(
@@ -534,7 +543,7 @@ impl Ui {
                             super::updates::Mode::Single,
                         );
                     } else {
-                        ui.confirm(pending)
+                        ui.review_groups(pending)
                     }
                 }
                 Err(msg) => ui.problem("导入提示", &msg),
@@ -562,24 +571,35 @@ impl Ui {
         );
         let groups = Rc::new(pending.groups);
         let count = groups.len();
+        let per_game = pending.batch && pending.stage.is_none();
+        let split_pack = groups.iter().any(|g| g.choices[0].package_member.is_some());
+        if split_pack {
+            body.append(&wrapped(
+                "同一合集包共用存放目录，只完整解压一次。仅导入部分游戏时会保留原包。",
+                "status",
+            ));
+        }
         if count == 1 {
             import_notice(&body, &groups[0].choices[..1]);
         } else if let Some(src) = &groups[0].choices[0].incoming {
             body.append(&wrapped(
                 &format!(
-                    "本批存放到 {}。入库后移动所选文件夹或删除原包。",
+                    "本批存放到 {}。入库后移动所选文件夹或删除完整导入的原包。",
                     src.target().path.display()
                 ),
                 "status",
             ));
         } else {
-            body.append(&wrapped(
-                "本批默认保留来源，可为每款游戏单独指定存放目录。",
-                "small",
-            ));
+            body.append(&wrapped("本批默认保留来源。", "small"));
         }
         let multiple = groups.iter().filter(|g| g.multiple()).count();
-        let packs = groups.iter().filter(|g| g.packed()).count();
+        let packs = groups
+            .iter()
+            .filter(|g| g.packed())
+            .map(|g| &g.source)
+            .collect::<HashSet<_>>()
+            .len();
+        let folders = groups.iter().filter(|g| !g.packed()).count();
         let stage = RefCell::new(pending.stage);
         let passwords = RefCell::new(pending.passwords);
         let line = h(10);
@@ -587,8 +607,7 @@ impl Ui {
         line.append(&txt(
             &format!(
                 "{} 个目录   ·   {packs} 个压缩包   ·   跳过 {} 项",
-                count - packs,
-                pending.skipped
+                folders, pending.skipped
             ),
             "muted",
         ));
@@ -608,17 +627,23 @@ impl Ui {
         let proton = btn("", "Windows 统一用 Proton", "", 0);
         let individual = gtk::CheckButton::with_label("逐款设置目录");
         let mut overrides = vec![];
+        let mut shared_folders = std::collections::HashMap::new();
         if pending.batch {
             tools.append(&all);
             if multiple > 0 && multiple < count {
                 tools.append(&singles)
             }
             tools.append(&none);
-            tools.append(&individual);
+            if per_game {
+                tools.append(&individual);
+            }
             tools.append(&space());
             tools.append(&proton);
             body.append(&tools);
-            let note=wrapped("单独指定的目录仅对该游戏生效，留空跟随本批设置。指定位置后，入库成功将移动整个游戏文件夹或删除原包。","status");
+            let note = wrapped(
+                "留空跟随本批设置。指定位置后，入库成功将移动所选游戏文件夹或删除完整导入的原包。",
+                "status",
+            );
             individual
                 .bind_property("active", &note, "visible")
                 .sync_create()
@@ -772,8 +797,24 @@ impl Ui {
                 engine.set_text(&default.engine);
                 runner.set_selected(default.runner as u32);
             }
-            if pending.batch {
-                let (row, folder) = input("本款存放目录", "", "留空跟随本批设置", Some(true));
+            if per_game {
+                let shared = default.package_member.is_some();
+                let (row, folder) = input(
+                    if shared {
+                        "本包存放目录（同步到同包游戏）"
+                    } else {
+                        "本款存放目录"
+                    },
+                    "",
+                    "留空跟随本批设置",
+                    Some(true),
+                );
+                if shared {
+                    let buffer = shared_folders
+                        .entry(group.source.clone())
+                        .or_insert_with(|| folder.buffer());
+                    folder.set_buffer(buffer);
+                }
                 individual
                     .bind_property("active", &row, "visible")
                     .sync_create()
@@ -893,7 +934,7 @@ impl Ui {
                     return;
                 };
                 game.runner = r;
-                if pending.batch && individual.is_active() {
+                if per_game && individual.is_active() {
                     let path = val(&overrides[index]);
                     if !path.is_empty() {
                         let result = managed::select(Path::new(&path), &ui.root, &ui.lib.borrow())
@@ -911,7 +952,7 @@ impl Ui {
                 complain(&error, "请至少选择一款游戏。");
                 return;
             }
-            if pending.batch && chosen.iter().any(|g| g.origin.is_some()) {
+            if per_game && chosen.iter().any(|g| g.origin.is_some()) {
                 if ui.busy.get() {
                     complain(&error, "已有导入正在进行。");
                     return;
@@ -1473,6 +1514,7 @@ impl Ui {
                 }
                 g.last_good = None;
                 g.origin = None;
+                g.package_member = None;
                 g.integration = Default::default();
             }
             if ui

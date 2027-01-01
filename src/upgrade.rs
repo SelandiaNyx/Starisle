@@ -100,8 +100,15 @@ impl Identity {
         let mut names = vec![];
         let mut version = g.game_version.as_ref().map(|v| v.value.clone());
         let source = g.game_version.as_ref().map(|v| v.source.clone());
-        let origin = g.origin.as_ref().and_then(|(p, _)| p.file_stem()?.to_str());
-        let folder = dir(g)
+        let origin = g
+            .origin
+            .as_ref()
+            .filter(|_| g.package_member.is_none())
+            .and_then(|(p, _)| p.file_stem()?.to_str());
+        let folder = g
+            .install_dir
+            .as_deref()
+            .unwrap_or_else(|| dir(g))
             .file_name()
             .and_then(|p| p.to_str())
             .filter(|s| Uuid::parse_str(s).is_err());
@@ -310,7 +317,13 @@ pub fn switch(current: &mut Game, index: usize) -> Res<()> {
     Ok(())
 }
 pub fn replace(root: &Path, mut old: Game, mut new: Game, choices: &Choices) -> Game {
+    let incoming = std::mem::take(&mut new.collections);
     carry_stats(&old, &mut new);
+    for name in incoming {
+        if !new.collections.contains(&name) {
+            new.collections.push(name);
+        }
+    }
     if choices.launcher {
         if (new.runner == Runner::Native) == (old.runner == Runner::Native) {
             new.runner = old.runner

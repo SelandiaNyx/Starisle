@@ -14,6 +14,10 @@
 
 运行环境的下载和续传见 src/runtimes/transfer.rs。分段缓存以安装包的 SHA-256 区分，位于 runners/ 下对应分支的 .partial-* 目录。请勿在公开报告里附上含临时访问参数的下载地址。
 
+## 多层目录和合集
+
+查找启动程序和子目录分组见 src/import.rs，选择窗口在 src/ui/dialogs/collections.rs。每个来源最多查找三层，找到可用入口后停止深入该分支。拆分同一个压缩包时，多个条目共用一次解压和一次校验。仅在所有子游戏入库后才清理原包。package_member 用于识别子目录，不能作为删除授权。迁移时按 install_dir 确认安装根目录，存档历史仍按程序所在目录记录。回归用例见 src/tests/nested.rs。
+
 ## 加密压缩包
 
 密码对话框在 src/ui/dialogs/password.rs。src/archive/password.rs 的密码只在本次扫描和展开期间使用，禁止将其写入日志、命令行、游戏元数据或配置。src/archive/seven.rs 通过标准输入传密码，从标准输出读取解压数据。文件路径与写入由星屿检查。默认测试依赖 7-Zip，使用模拟数据。额外的 RAR 验证见 src/tests/encrypted.rs。

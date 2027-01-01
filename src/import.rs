@@ -5,7 +5,7 @@ use crate::{
     storage::{managed::Source, Root},
 };
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -41,8 +41,47 @@ impl Group {
         if let Some((_, rel)) = &game.origin {
             rel.to_string_lossy().into_owned()
         } else {
-            name(&game.exe)
+            game.exe
+                .strip_prefix(&self.source)
+                .unwrap_or(&game.exe)
+                .to_string_lossy()
+                .into_owned()
         }
+    }
+    // Ignore common wrapper directories. Several binaries in the same directory
+    // remain alternatives, even after splitting the surrounding collection.
+    pub fn branches(&self) -> BTreeMap<PathBuf, Vec<usize>> {
+        let mut groups = BTreeMap::<PathBuf, Vec<usize>>::new();
+        if !self.multiple() {
+            return groups;
+        }
+        let dirs = self
+            .choices
+            .iter()
+            .filter_map(|g| {
+                let rel = match &g.origin {
+                    Some((_, path)) => path.as_path(),
+                    None => g.exe.strip_prefix(&self.source).ok()?,
+                };
+                rel.parent()
+            })
+            .collect::<Vec<_>>();
+        if dirs.len() != self.choices.len() {
+            return groups;
+        }
+        let Some(common) = dirs[0]
+            .ancestors()
+            .find(|p| dirs.iter().all(|dir| dir.starts_with(p)))
+        else {
+            return groups;
+        };
+        for (i, dir) in dirs.into_iter().enumerate() {
+            let Some(child) = dir.strip_prefix(common).unwrap().iter().next() else {
+                return BTreeMap::new();
+            };
+            groups.entry(common.join(child)).or_default().push(i);
+        }
+        groups
     }
     pub fn choose(&self, index: Option<usize>) -> Res<Game> {
         let index = if self.multiple() { index } else { Some(0) };
@@ -62,6 +101,91 @@ pub struct Pending {
     pub batch: bool,
 }
 impl Pending {
+    pub fn split(&mut self, selected: &HashSet<usize>) -> Res<()> {
+        if selected.is_empty() {
+            return Ok(());
+        }
+        let mut expanded = Vec::new();
+        for (i, group) in self.groups.iter().enumerate() {
+            if !selected.contains(&i) {
+                continue;
+            }
+            let branches = group.branches();
+            let count = branches.len();
+            if count < 2 {
+                return Err("该来源没有可拆分的游戏目录。".into());
+            }
+            let packed = group.packed();
+            let incoming = group.choices[0].incoming.as_ref();
+            if let Some(src) = incoming {
+                src.check()?;
+            }
+            for (dir, indices) in branches {
+                let source = if packed {
+                    group.source.clone()
+                } else {
+                    group.source.join(&dir)
+                };
+                let child = if packed {
+                    incoming.cloned()
+                } else {
+                    Source::capture(&source, incoming.map(Source::target))?
+                };
+                let mut choices = Vec::new();
+                for index in indices {
+                    let mut g = group.choices[index].clone();
+                    g.collections.push(group.title().to_owned());
+                    g.title = name(&dir);
+                    if packed {
+                        g.package_member = Some((dir.clone(), count));
+                    } else {
+                        g.install_dir = Some(source.clone());
+                    }
+                    g.incoming = child.clone();
+                    choices.push(g);
+                }
+                expanded.push(Group { source, choices });
+            }
+        }
+        self.groups = std::mem::take(&mut self.groups)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, g)| (!selected.contains(&i)).then_some(g))
+            .chain(expanded)
+            .collect();
+        self.groups
+            .sort_by_cached_key(|g| (!g.multiple(), g.title().to_lowercase(), g.source.clone()));
+        self.batch = true;
+        Ok(())
+    }
+    // A partial import may leave already registered siblings in the source
+    // tree. Never re-offer their common parent as a movable installation.
+    fn add_folder(
+        &mut self,
+        source: PathBuf,
+        choices: Vec<Game>,
+        incoming: Option<Source>,
+        known: &HashSet<&Path>,
+    ) -> Res<usize> {
+        if !choices.iter().any(|g| known_game(g, &source, known)) {
+            self.add(source, choices, incoming);
+            return Ok(0);
+        }
+        let mut pending = Pending::default();
+        pending.add(source.clone(), choices, incoming);
+        if !pending.groups[0].branches().is_empty() {
+            pending.split(&[0].into())?;
+        }
+        let before = pending.groups.len();
+        pending
+            .groups
+            .retain(|group| !group.choices.iter().any(|g| known_game(g, &source, known)));
+        let skipped = before - pending.groups.len();
+        self.skipped += skipped;
+        self.batch = true;
+        self.groups.extend(pending.groups);
+        Ok(skipped)
+    }
     fn add(&mut self, source: PathBuf, mut choices: Vec<Game>, incoming: Option<Source>) {
         if choices.is_empty() {
             self.skipped += 1;
@@ -202,91 +326,114 @@ pub(crate) fn is_pack(path: &Path) -> bool {
     matches!(ext(path).as_str(), "zip" | "7z" | "rar")
 }
 
-// A game directory contributes only its immediate executables. Engine probes
-// can still read known metadata paths such as www/js/rpg_core.js.
+pub const DEPTH: usize = 3;
+fn ignored_dir(part: &std::ffi::OsStr) -> bool {
+    let dir = part.to_string_lossy().to_ascii_lowercase();
+    dir.starts_with('.')
+        || dir.ends_with("_data")
+        || [
+            "__macosx",
+            "engine",
+            "plugins",
+            "lib",
+            "lib64",
+            "redist",
+            "_commonredist",
+            "node_modules",
+            "monobleedingedge",
+            "locales",
+            "renpy",
+            "drive_c",
+            "tools",
+            "directx",
+            "vcredist",
+        ]
+        .contains(&dir.as_str())
+}
+
+// Search independent branches, stopping at the first launcher in each.
 pub(crate) fn local_choices(folder: &Path) -> Res<Vec<Game>> {
-    let mut found = vec![];
-    for item in fs::read_dir(folder).map_err(err)? {
-        let item = item.map_err(err)?;
-        if !item.file_type().map_err(err)?.is_file() {
-            continue;
+    let mut found = Vec::new();
+    let mut todo = vec![(folder.to_owned(), 1)];
+    let mut visited = 0;
+    while let Some((dir, level)) = todo.pop() {
+        let mut children = Vec::new();
+        let start = found.len();
+        for item in fs::read_dir(&dir).map_err(err)? {
+            visited += 1;
+            if visited > 200_000 {
+                return Err("目录条目过多，请选择更具体的游戏目录。".into());
+            }
+            let item = item.map_err(err)?;
+            let ty = item.file_type().map_err(err)?;
+            let file = item.file_name();
+            if file.to_str().is_none_or(|s| s.starts_with('.')) {
+                continue;
+            }
+            if ty.is_dir() && level < DEPTH && !ignored_dir(&file) {
+                children.push((item.path(), level + 1));
+            } else if ty.is_file() && !is_pack(&item.path()) {
+                if let Some(mut g) = candidate(&item.path(), false) {
+                    if level > 1 {
+                        g.title = name(folder);
+                        g.install_dir = Some(folder.to_owned());
+                    }
+                    found.push(g);
+                    if found.len() > 5000 {
+                        return Err("启动文件超过 5000 个，请分批扫描。".into());
+                    }
+                }
+            }
         }
-        let exe = item.path();
-        if exe.to_str().is_none() || name(&exe).starts_with('.') || is_pack(&exe) {
-            continue;
-        }
-        if let Some(g) = candidate(&exe, false) {
-            found.push(g)
+        if start == found.len() {
+            todo.extend(children);
         }
     }
     Ok(found)
 }
+
 fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game>> {
     let entries = passwords.entries(file)?;
     let mut seen = HashSet::new();
-    for (path, _) in &entries {
-        seen.insert(path.clone());
-        if let Some(first) = path.iter().next() {
-            seen.insert(PathBuf::from(first));
+    let mut launchers = Vec::new();
+    let mut dirs = HashSet::new();
+    for (path, exec) in &entries {
+        // Engine probes never address paths deeper than www/js/... below the launcher.
+        if path.components().count() <= DEPTH + 2 {
+            seen.extend(path.ancestors().take_while(|p| !p.as_os_str().is_empty()));
         }
-        if let Some(parent) = path.parent() {
-            seen.insert(parent.to_owned());
-        }
-    }
-    let mut root = vec![];
-    let mut wrapped = vec![];
-    for (path, exec) in entries {
-        let depth = path.components().count();
-        if !(1..=2).contains(&depth)
-            || path
-                .iter()
-                .any(|part| part.to_string_lossy().starts_with('.'))
+        let Some(dir) = path.parent() else { continue };
+        if path.components().count() > DEPTH
+            || name(path).starts_with('.')
+            || dir.iter().any(ignored_dir)
         {
             continue;
         }
-        if depth == 2 {
-            let parent = name(path.parent().unwrap()).to_ascii_lowercase();
-            if parent.ends_with("_data")
-                || [
-                    "__macosx",
-                    "engine",
-                    "plugins",
-                    "lib",
-                    "lib64",
-                    "redist",
-                    "_commonredist",
-                    "node_modules",
-                    "monobleedingedge",
-                    "locales",
-                    "renpy",
-                    "drive_c",
-                ]
-                .contains(&parent.as_str())
-            {
-                continue;
-            }
-        }
-        let Some(r) = named_kind(&path, false)
-            .or_else(|| (exec && ext(&path).is_empty()).then_some(Runner::Native))
-        else {
-            continue;
-        };
-        let mut g = Game::create(
-            file.join(&path),
-            stem(file),
-            detect(&path, |p| seen.contains(&p)),
-            r,
-        );
-        g.origin = Some((file.to_owned(), path));
-        if depth == 1 {
-            root.push(g)
-        } else {
-            wrapped.push(g)
+        if let Some(r) = named_kind(path, false)
+            .or_else(|| (*exec && ext(path).is_empty()).then_some(Runner::Native))
+        {
+            dirs.insert(dir);
+            launchers.push((path, r));
         }
     }
-    // A wrapper folder is common in distributed games. Do not mix its helpers
-    // into the choices when the archive already has a root launcher.
-    Ok(if root.is_empty() { wrapped } else { root })
+    let mut games = Vec::new();
+    for (path, r) in launchers {
+        if path.ancestors().skip(2).any(|p| dirs.contains(p)) {
+            continue;
+        }
+        let mut g = Game::create(
+            file.join(path),
+            stem(file),
+            detect(path, |p| seen.contains(p.as_path())),
+            r,
+        );
+        g.origin = Some((file.to_owned(), path.to_owned()));
+        games.push(g);
+        if games.len() > 5000 {
+            return Err("压缩包内的启动文件超过 5000 个。".into());
+        }
+    }
+    Ok(games)
 }
 
 #[cfg(test)]
@@ -332,6 +479,13 @@ fn extract_package(
     }
     Ok(stage)
 }
+pub(crate) fn known_game(g: &Game, source: &Path, known: &HashSet<&Path>) -> bool {
+    g.exe
+        .ancestors()
+        .skip(1)
+        .take_while(|d| d.starts_with(source))
+        .any(|d| known.contains(d))
+}
 pub fn scan_with(
     path: &Path,
     base: &Path,
@@ -367,12 +521,25 @@ pub fn scan_with(
     if allow_game_dir && pending.batch {
         let incoming = Source::capture(&p, target)?;
         let choices = local_choices(&p)?;
-        if !choices.is_empty() {
-            if known.contains(p.as_path()) {
-                return Err("这个游戏目录已入库。更新时请选解压到另一个目录的新版。".into());
+        let direct = choices.iter().any(|g| g.exe.parent() == Some(&p));
+        let mixed = !direct
+            && fs::read_dir(&p).map_err(err)?.flatten().any(|e| {
+                e.file_type().is_ok_and(|t| t.is_file())
+                    && is_pack(&e.path())
+                    && !name(&e.path()).starts_with('.')
+            });
+        if !mixed {
+            if choices.is_empty() {
+                return Err(
+                    "目录前三层没有找到启动程序。可直接选择启动文件，或用批量导入扫描各个子目录。"
+                        .into(),
+                );
             }
             pending.batch = false;
-            pending.add(p, choices, incoming);
+            pending.add_folder(p, choices, incoming, &known)?;
+            if pending.groups.is_empty() {
+                return Err("这个游戏目录已入库。更新时请选解压到另一个目录的新版。".into());
+            }
             return Ok(pending);
         }
     }
@@ -423,7 +590,11 @@ pub fn scan_with(
                     if count > 5000 {
                         return Err("启动文件超过 5000 个，请分批扫描。".into());
                     }
-                    pending.add(source, choices, incoming)
+                    if ty.is_dir() {
+                        duplicate += pending.add_folder(source, choices, incoming, &known)?;
+                    } else {
+                        pending.add(source, choices, incoming);
+                    }
                 }
                 Err(e) => {
                     pending.skipped += 1;
@@ -480,7 +651,7 @@ pub fn scan_with(
         return Err(if pending.batch {
             "请选择包含多个游戏文件夹或压缩包的上级目录。单个游戏可用「选择启动文件」导入。"
         } else {
-            "没有找到可用的启动程序，请检查压缩包的根目录或外层文件夹。"
+            "压缩包前三层没有找到可用的启动程序。请解压后手动选择启动文件。"
         }
         .into());
     }
@@ -503,22 +674,21 @@ pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwo
         stages: vec![],
         errors: vec![],
     };
-    let mut packs = std::collections::BTreeMap::<PathBuf, Game>::new();
+    let mut packs = BTreeMap::<PathBuf, Vec<Game>>::new();
     for game in items {
         if let Some((file, _)) = &game.origin {
-            if packs.contains_key(file) {
-                result
-                    .errors
-                    .push(format!("{} · 已选择其他启动程序", name(file)));
-                continue;
-            }
-            packs.insert(file.clone(), game);
+            packs.entry(file.clone()).or_default().push(game);
         } else {
             result.games.push(game)
         }
     }
-    for (file, mut g) in packs {
-        let stage = match extract_package(&mut passwords, &file, base, &mut g.incoming) {
+    for (file, mut games) in packs {
+        if let Err(e) = check_package(games.iter()) {
+            result.errors.push(format!("{} · {e}", name(&file)));
+            continue;
+        }
+        let mut incoming = games[0].incoming.clone();
+        let stage = match extract_package(&mut passwords, &file, base, &mut incoming) {
             Err(_) if passwords.cancelled => {
                 return Expanded {
                     games: vec![],
@@ -532,19 +702,57 @@ pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwo
                 continue;
             }
         };
-
-        let rel = &g.origin.as_ref().unwrap().1;
-        if !crate::catalog::safe(&stage.path, rel) {
+        if games
+            .iter()
+            .any(|g| !crate::catalog::safe(&stage.path, &g.origin.as_ref().unwrap().1))
+        {
             result
                 .errors
-                .push(format!("{} · 启动文件变化，请重新扫描", g.title));
+                .push(format!("{} · 启动文件变化，请重新扫描", name(&file)));
             continue;
         }
-        g.exe = stage.path.join(rel);
-        g.engine = engine(&g.exe);
-        g.detect_version();
-        result.games.push(g);
+        for g in &mut games {
+            g.exe = stage.path.join(&g.origin.as_ref().unwrap().1);
+            g.engine = engine(&g.exe);
+            g.detect_version();
+            g.incoming = incoming.clone();
+        }
+        result.games.extend(games);
         result.stages.push(stage);
     }
     result
+}
+
+// All members of a single extraction must have disjoint sibling roots and
+// the same destination. Only a complete selection may release the archive.
+pub(crate) fn check_package<'a>(games: impl Iterator<Item = &'a Game> + Clone) -> Res<bool> {
+    let first = games.clone().next().ok_or("未选择游戏")?;
+    let total = first.package_member.as_ref().map_or(1, |(_, n)| *n);
+    let mut roots = HashSet::new();
+    for game in games {
+        let (file, rel) = game.origin.as_ref().ok_or("压缩包来源无效。")?;
+        if game.incoming.as_ref().map(Source::target) != first.incoming.as_ref().map(Source::target)
+            || game.incoming.as_ref().is_some_and(|src| src.path != *file)
+        {
+            return Err("同一压缩包请使用同一个存放目录。".into());
+        }
+        let member = match (&game.package_member, &first.package_member) {
+            (None, None) => Path::new(""),
+            (Some((dir, n)), Some((base, _)))
+                if *n == total
+                    && total > 1
+                    && dir.parent() == base.parent()
+                    && !dir.as_os_str().is_empty()
+                    && rel.starts_with(dir)
+                    && rel != dir =>
+            {
+                dir.as_path()
+            }
+            _ => return Err("合集目录与启动文件不一致。".into()),
+        };
+        if !roots.insert(member) || roots.len() > total {
+            return Err("同一目录只能选择一个启动程序。".into());
+        }
+    }
+    Ok(roots.len() == total)
 }

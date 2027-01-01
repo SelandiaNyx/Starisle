@@ -41,7 +41,10 @@ fn watched_roots_are_first_level_and_bound_to_a_volume() {
     t.game("lib/nested/deeper");
     fs::write(path.join("file.zip"), b"").unwrap();
     let items = r.inspect(&db).unwrap().new;
-    assert_eq!(items, vec![path.join("file.zip"), path.join("new")]);
+    assert_eq!(
+        items,
+        vec![path.join("file.zip"), path.join("nested"), path.join("new")]
+    );
     r.watch = false;
     assert!(r.inspect(&db).unwrap().new.is_empty());
     fs::rename(&path, t.0.join("offline")).unwrap();
