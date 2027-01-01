@@ -146,6 +146,13 @@ pub fn migrate_locked(anchor: &Path, dest: &Path) -> Res<String> {
             update(g)
         }
     }
+    db.runtime_history = std::mem::take(&mut db.runtime_history)
+        .into_iter()
+        .map(|(mut p, history)| {
+            rebase(&mut p, &src, dest);
+            (p, history)
+        })
+        .collect();
     let cfg = &mut db.config;
     for p in [&mut cfg.wine, &mut cfg.umu, &mut cfg.proton] {
         rebase_text(p, &src, dest)

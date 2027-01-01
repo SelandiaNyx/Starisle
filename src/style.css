@@ -13,6 +13,9 @@ button.primary{background:#70e9cb;color:#0a2826;border:none;padding:9px 18px;fon
 button.primary:hover{background:#93f6da;}
 button.primary:active{background:#51b89f;}
 button:disabled{opacity:.55;}
+button.version-select{min-width:20px;min-height:20px;padding:0;border-radius:6px;background:#111924;border-color:#506379;font-size:14px;font-weight:800;}
+button.version-select:hover{border-color:#7bdac8;}
+button.version-select:checked{background:#6ee2ca;color:#0a2826;border-color:#6ee2ca;}
 button.danger{background:#432331;color:#ff9bae;border-color:#613345;}
 button.danger:hover{background:#552638;}
 button.flat,button.nav{background:transparent;border-color:transparent;box-shadow:none;}

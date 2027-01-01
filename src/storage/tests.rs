@@ -116,6 +116,13 @@ fn data_migration_relocates_settings_and_preserves_original_backup_manifest() {
     fs::write(&f, b"latest").unwrap();
     db.games.push(g);
     db.config.proton = src.join("runners/foo").display().to_string();
+    db.runtime_history.insert(
+        src.join("runners/foo"),
+        crate::runtimes::manage::History {
+            first_seen: 1,
+            last_used: 71,
+        },
+    );
     db.save(&src).unwrap();
     std::os::unix::fs::symlink(&f, src.join("link")).unwrap();
     let locked = data::lock(&src).unwrap();
@@ -132,6 +139,10 @@ fn data_migration_relocates_settings_and_preserves_original_backup_manifest() {
     assert_eq!(
         PathBuf::from(&loaded.config.proton),
         dst.join("runners/foo")
+    );
+    assert_eq!(
+        loaded.runtime_history[&dst.join("runners/foo")].last_used,
+        71
     );
     let new = &loaded.games[0];
     assert!(new.exe.starts_with(&dst));

@@ -368,6 +368,7 @@ impl Ui {
             glib::Propagation::Proceed
         });
         ui.build();
+        ui.observe_versions();
         ui.watch_roots();
         match std::env::var("STARISLE_PAGE").as_deref() {
             Ok("disks") => ui.open_tool(10),
@@ -1161,7 +1162,20 @@ impl Ui {
     fn monitor(self: &App, game: Game, mut child: std::process::Child, lease: services::Prepared) {
         let id = &game.id;
         let then = Instant::now();
+        let actual = self
+            .runtimes
+            .live
+            .borrow()
+            .get(id)
+            .cloned()
+            .filter(|c| c.runner != Runner::Native);
+        let local = actual
+            .as_ref()
+            .map(|_| crate::runtimes::inventory::discover(&self.root, &self.lib.borrow()));
         self.update(|db| {
+            if let (Some(items), Some(c)) = (&local, &actual) {
+                crate::runtimes::manage::record(db, items, c, now())
+            }
             if let Some(g) = db.games.iter_mut().find(|g| &g.id == id) {
                 g.last_play = now();
                 g.sessions = g.sessions.saturating_add(1)

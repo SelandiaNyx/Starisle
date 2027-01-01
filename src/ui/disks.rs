@@ -8,7 +8,7 @@ use crate::storage::{self, clean, dedup, moves, Info, Root, Usage};
 use std::collections::HashMap;
 use uuid::Uuid;
 const PAGE: usize = 10;
-fn short_path(p: &Path) -> String {
+pub(super) fn short_path(p: &Path) -> String {
     p.strip_prefix(glib::home_dir())
         .map(|r| format!("~/{}", r.display()))
         .unwrap_or_else(|_| p.display().to_string())

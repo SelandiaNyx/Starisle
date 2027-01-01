@@ -10,6 +10,7 @@ use std::{
 };
 use uuid::Uuid;
 pub mod inventory;
+pub mod manage;
 pub mod offline;
 mod transfer;
 

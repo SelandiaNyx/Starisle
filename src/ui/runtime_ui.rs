@@ -1,6 +1,7 @@
 //! All jobs belong to the application. Rebuilding a page only drops the
 //! transient views of a job. In particular no window or widget owns a download.
 use super::*;
+mod management;
 use crate::runtimes::{
     inventory::{self, Choice, Local},
     Family, Kind, Release, ALL,
@@ -99,7 +100,7 @@ pub(super) struct Hub {
     imported: RefCell<Option<Res<String>>>,
     refresh_scheduled: Cell<bool>,
     expanded: RefCell<Option<PathBuf>>,
-    removing: RefCell<Option<PathBuf>>,
+    manager: management::Manager,
     meters: RefCell<HashMap<Kind, Meter>>,
     badge: RefCell<Option<glib::WeakRef<Label>>>,
 }
@@ -281,7 +282,7 @@ impl Ui {
         b
     }
     pub(super) fn open_runtimes(self: &App) {
-        self.runtimes.removing.take();
+        self.runtimes.manager.clear();
         self.tab.set(PAGE);
         self.search.set_text("");
         self.reset()
@@ -319,7 +320,7 @@ impl Ui {
     fn select_runtime_section(self: &App, s: Section) {
         self.runtimes.section.set(s);
         self.runtimes.expanded.take();
-        self.runtimes.removing.take();
+        self.runtimes.manager.clear();
         self.search.set_text("");
         self.reset()
     }
@@ -433,6 +434,9 @@ impl Ui {
                     .await
                     .unwrap_or_else(|_| Err("安装任务异常结束。".into()));
             timer.remove();
+            if res.is_ok() {
+                ui.observe_versions()
+            }
             let result = res.map(|_| format!("已安装 {label}"));
             let msg = match &result {
                 Ok(s) => s.clone(),
@@ -758,6 +762,7 @@ impl Ui {
             Family::Wine => "W",
             Family::Umu => "U",
         };
+        self.version_select(&row, item, usage.running > 0);
         row.append(&stamp(mark_text, item.family));
         let detail = if usage.games.is_empty() {
             format!("{}   ·   暂无游戏使用", item.source)
@@ -770,6 +775,7 @@ impl Ui {
             )
         };
         row.append(&heading(&item.label, &detail));
+        self.version_size(&row, item, db);
         row.append(&self.default_button(item, defaults));
         let toggle = action(if expanded { "收起" } else { "详情" }, "");
         let ui = self.clone();
@@ -778,7 +784,6 @@ impl Ui {
             ui.runtimes
                 .expanded
                 .replace((!expanded).then(|| path.clone()));
-            ui.runtimes.removing.take();
             ui.render()
         });
         row.append(&toggle);
@@ -825,43 +830,14 @@ impl Ui {
             options.append(&space());
             if item.owned.is_none() {
                 options.append(&txt("由外部管理", "small"))
-            } else if usage.blocked() {
-                options.append(&txt("仍有引用，暂不可移除", "small"))
-            } else if self.runtimes.removing.borrow().as_ref() == Some(&item.path) {
-                let cancel = action("取消", "");
-                let ui = self.clone();
-                cancel.connect_clicked(move |_| {
-                    ui.runtimes.removing.take();
-                    ui.render()
-                });
-                options.append(&cancel);
-                let confirm = action("确认移至回收站", "danger");
-                let ui = self.clone();
-                let item = item.clone();
-                confirm.connect_clicked(move |_| {
-                    let result = item
-                        .removable_dir(&ui.root, &ui.lib.borrow(), &ui.runtimes.live.borrow())
-                        .and_then(|dir| {
-                            gio::File::for_path(dir)
-                                .trash(gio::Cancellable::NONE)
-                                .map_err(err)
-                        });
-                    ui.runtimes.removing.take();
-                    ui.render();
-                    match result {
-                        Ok(()) => ui.notify("已移至回收站。"),
-                        Err(e) => ui.notify(&e),
-                    }
-                });
-                options.append(&confirm)
+            } else if usage.running > 0 {
+                options.append(&txt("运行中，退出游戏后可卸载", "small"))
             } else {
-                let remove = action("移除版本", "danger");
+                let remove = action("卸载版本…", "danger");
                 let ui = self.clone();
                 let path = item.path.clone();
-                remove.connect_clicked(move |_| {
-                    ui.runtimes.removing.replace(Some(path.clone()));
-                    ui.render()
-                });
+                remove
+                    .connect_clicked(move |_| ui.confirm_uninstall(HashSet::from([path.clone()])));
                 options.append(&remove)
             }
             info.append(&options);
@@ -883,6 +859,8 @@ impl Ui {
         let refresh = action("刷新本机", "");
         let ui = self.clone();
         refresh.connect_clicked(move |_| {
+            ui.runtimes.manager.invalidate();
+            ui.observe_versions();
             ui.render();
             ui.notify("本机运行环境已刷新。")
         });
@@ -1004,7 +982,7 @@ impl Ui {
                 "检查更新后可选择历史版本。下载在后台继续，安装后可手动设为默认。"
             }
             Section::Installed => {
-                "更改默认版本只影响跟随默认设置的游戏。展开详情可查看路径和引用情况。"
+                "按星屿的启动记录统计。未记录过启动的版本从首次检测起算。外部版本仅供查看和切换。"
             }
             Section::Tasks => "显示本次打开星屿后，各分支最近一次检查或安装的结果。",
         };
@@ -1013,6 +991,11 @@ impl Ui {
         hint.set_margin_bottom(4);
         self.body.append(&hint);
         let mut count = 0;
+        let listed = if section == Section::Installed {
+            self.version_tools(db, &local, &defaults, query)
+        } else {
+            HashSet::new()
+        };
         if section == Section::Tasks {
             let mut jobs: Vec<_> = ALL
                 .into_iter()
@@ -1040,18 +1023,7 @@ impl Ui {
                     .collect();
                 let entries: Vec<_> = local
                     .iter()
-                    .filter(|x| {
-                        x.family == f
-                            && format!(
-                                "{} {} {} {}",
-                                x.label,
-                                x.source,
-                                x.path.display(),
-                                f.title()
-                            )
-                            .to_lowercase()
-                            .contains(query)
-                    })
+                    .filter(|x| x.family == f && listed.contains(&x.path))
                     .collect();
                 let n = if section == Section::Installed {
                     entries.len()
@@ -1082,6 +1054,8 @@ impl Ui {
         if count == 0 {
             let msg = if !query.is_empty() {
                 "没有符合搜索条件的运行环境。"
+            } else if section == Section::Installed && self.runtimes.manager.filter.get() != 0 {
+                "没有符合当前筛选条件的版本。"
             } else if section == Section::Tasks {
                 "还没有任务。可以先检查全部更新。"
             } else {
@@ -1175,7 +1149,7 @@ impl Ui {
                 glib::spawn_future_local(async move {
                     let res=gio::spawn_blocking(move||offline::install(&root,&file,&sha)).await.unwrap_or_else(|_|Err("安装任务异常结束。".into()));
                     ui.runtimes.importing.set(false);
-                    if res.is_ok() {ui.runtimes.section.set(Section::Installed);ui.notify("已安装本地 Proton，可在本机已安装中设为默认。")}
+                    if res.is_ok() {ui.observe_versions();ui.runtimes.manager.clear();ui.runtimes.manager.filter.set(0);ui.runtimes.section.set(Section::Installed);ui.notify("已安装本地 Proton，可在本机已安装中设为默认。")}
                     else {ui.notify("本地安装失败，请查看运行环境。")}
                     ui.runtimes.imported.replace(Some(res));
                     if ui.tab.get()==PAGE {ui.search.set_text("");ui.render()}

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
     pub family: Family,
     pub label: String,
@@ -288,15 +288,25 @@ impl Usage {
     }
 }
 impl Local {
-    fn matches(&self, raw: &str) -> bool {
+    pub(super) fn matches(&self, raw: &str) -> bool {
+        let raw = raw.trim();
         if raw.is_empty() {
             return false;
         }
         let p = Path::new(raw);
         if !p.is_absolute() {
-            return self.family == Family::Proton && raw == self.label;
+            return if self.family == Family::Proton {
+                raw == self.label
+            } else {
+                launch::find(raw).is_some_and(|bin| identity(&bin) == identity(&self.path))
+            };
         }
-        p == self.path || identity(p) == identity(&self.path)
+        p == self.path
+            || identity(p) == identity(&self.path)
+            || self.owned.is_some()
+                && self
+                    .bundle_root()
+                    .is_some_and(|dir| p.starts_with(dir) || identity(p).starts_with(identity(dir)))
     }
     pub fn is_default(&self, defaults: &Choice) -> bool {
         self.matches(defaults.get(self.family))

@@ -14,6 +14,10 @@
 
 运行环境的下载和续传见 src/runtimes/transfer.rs。分段缓存以安装包的 SHA-256 区分，位于 runners/ 下对应分支的 .partial-* 目录。请勿在公开报告里附上含临时访问参数的下载地址。
 
+## 运行器清理
+
+运行器使用时间记录在 library.json 的 runtime_history 中。仅记录星屿成功创建启动进程后解析到的版本，历史未知时按首次检测时间计算。卸载清单、引用切换和占用统计见 src/runtimes/manage.rs 和 manage/。确认页见 src/ui/runtime_ui/management.rs。测试卸载时同时隔离 HOME、XDG_DATA_HOME 和 STARISLE_HOME，确保测试回收站、运行器和游戏库都属于临时目录。
+
 ## 多硬盘和迁移排查
 
 先使用 `./starisle --check-data` 检查。数据迁移后从最初目录的 .starisle-location.json 定位当前数据目录。核对 .starisle-data、游戏盘的 .starisle-library 标记以及硬盘实际挂载位置。不得把旧副本误认为最新进度。不要手动修改历史存档索引，恢复时按旧数据目录和 past_dirs 解析路径。

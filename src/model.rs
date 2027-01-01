@@ -152,6 +152,8 @@ impl Config {
 pub struct Library {
     pub version: u32,
     pub games: Vec<Game>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub runtime_history: std::collections::BTreeMap<PathBuf, crate::runtimes::manage::History>,
     pub config: Config,
     #[serde(default = "crate::saves::Settings::legacy")]
     pub saves: crate::saves::Settings,
@@ -163,6 +165,7 @@ impl Default for Library {
         Self {
             version: 2,
             games: vec![],
+            runtime_history: Default::default(),
             config: Config::default(),
             saves: Default::default(),
             list: false,
