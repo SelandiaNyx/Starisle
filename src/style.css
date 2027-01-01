@@ -97,3 +97,10 @@ progressbar.runtime-progress progress{min-width:2px;margin:0;background:#6ce3c6;
 .save-confirm{background:#1b2e36;border:1px solid #315259;border-radius:10px;}
 button.save-step{min-width:19px;padding:5px 7px;font-size:16px;}
 checkbutton.snapshot check{margin-right:9px;}
+.sidebar button.nav{padding:6px 12px;min-height:22px;}
+.sidebar .sideheading{margin:6px 12px 4px;}
+.disk-block{background:#151e2a;border:1px solid #263447;border-radius:14px;}
+.metric{font-weight:780;font-size:20px;color:#78e6cc;}
+.disk-block switch{background:#364457;border:0;min-width:40px;}
+.disk-block switch:checked{background:#44bda6;}
+.disk-block switch slider{background:#eef7fb;border:none;min-width:18px;min-height:18px;}

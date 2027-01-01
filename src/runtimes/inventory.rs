@@ -62,9 +62,24 @@ pub fn proton_choices(root: &Path) -> Vec<Local> {
             push(&mut rows, Family::Proton, &p, name(&p), source, None)
         }
     }
-    for kind in ALL.into_iter().filter(|k| k.family() == Family::Proton) {
+    for kind in ALL
+        .into_iter()
+        .chain([Kind::Local])
+        .filter(|k| k.family() == Family::Proton)
+    {
         for p in kind.installed(root) {
-            push(&mut rows, Family::Proton, &p, name(&p), "星屿", Some(kind))
+            push(
+                &mut rows,
+                Family::Proton,
+                &p,
+                name(&p),
+                if kind == Kind::Local {
+                    "本地导入"
+                } else {
+                    "星屿"
+                },
+                Some(kind),
+            )
         }
     }
     rows

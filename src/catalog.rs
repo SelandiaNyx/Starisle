@@ -66,7 +66,7 @@ fn atomic(dest: &Path, data: &[u8]) -> Res<()> {
     }
     result.map_err(err)
 }
-fn pump(p: &Path, mut target: Option<&mut File>) -> Res<Blob> {
+pub(crate) fn pump(p: &Path, mut target: Option<&mut File>) -> Res<Blob> {
     let mut src = File::open(p).map_err(|e| format!("{} · {e}", p.display()))?;
     let mut b = vec![0; 128 * 1024];
     let mut size = 0;

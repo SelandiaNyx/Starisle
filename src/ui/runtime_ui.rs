@@ -95,6 +95,8 @@ pub(super) struct Hub {
     pub(super) live: RefCell<HashMap<String, Choice>>,
     tracks: RefCell<HashMap<Kind, Channel>>,
     section: Cell<Section>,
+    importing: Cell<bool>,
+    imported: RefCell<Option<Res<String>>>,
     refresh_scheduled: Cell<bool>,
     expanded: RefCell<Option<PathBuf>>,
     removing: RefCell<Option<PathBuf>>,
@@ -106,10 +108,12 @@ impl Hub {
         self.meters.borrow_mut().clear()
     }
     pub(super) fn downloading(&self) -> bool {
-        self.tracks
-            .borrow()
-            .values()
-            .any(|c| matches!(c.job, Some(Job::Download { .. })))
+        self.importing.get()
+            || self
+                .tracks
+                .borrow()
+                .values()
+                .any(|c| matches!(c.job, Some(Job::Download { .. })))
     }
     fn tick(&self) {
         let tracks = self.tracks.borrow();
@@ -184,6 +188,7 @@ fn stamp(name: &str, family: Family) -> Label {
 }
 fn mark(k: Kind) -> Label {
     let name = match k {
+        Kind::Local => "PC",
         Kind::Ge => "GE",
         Kind::UmuProton => "UM",
         Kind::Dw => "DW",
@@ -383,9 +388,13 @@ impl Ui {
             if c.job.is_some() {
                 return;
             }
-            let Some(r) = c.selection().cloned() else {
+            let Some(mut r) = c.selection().cloned() else {
                 return;
             };
+            if let Err(e) = r.use_source(&self.lib.borrow().config) {
+                self.notify(&e);
+                return;
+            }
             if kind.folder(&root).join(&r.label).exists() {
                 self.notify("此版本目录已存在，未重复安装。");
                 return;
@@ -870,6 +879,7 @@ impl Ui {
         let head = h(10);
         head.append(&txt("运行环境", "h1"));
         head.append(&space());
+        self.runtime_sources(&head, db);
         let refresh = action("刷新本机", "");
         let ui = self.clone();
         refresh.connect_clicked(move |_| {
@@ -980,6 +990,15 @@ impl Ui {
             tabs.append(&control);
         }
         self.body.append(&tabs);
+        if let Some(result) = self.runtimes.imported.borrow().as_ref() {
+            let label = match result {
+                Ok(msg) => wrapped(msg, "status"),
+                Err(msg) => wrapped(msg, "error"),
+            };
+            label.set_margin_top(10);
+            label.set_selectable(true);
+            self.body.append(&label)
+        }
         let intro = match section {
             Section::Catalogue => {
                 "检查更新后可选择历史版本。下载在后台继续，安装后可手动设为默认。"
@@ -1085,4 +1104,85 @@ fn matches_query(k: Kind, c: Option<&Channel>, query: &str) -> bool {
                 .iter()
                 .any(|r| r.label.to_lowercase().contains(query))
         })
+}
+impl Ui {
+    fn runtime_sources(self: &App, head: &Row, db: &Library) {
+        use crate::runtimes::offline;
+        use dialogs::{buttons, complain, input, parent, window};
+        let source = action(
+            if db.config.mirror_enabled {
+                "镜像加速"
+            } else {
+                "GitHub 直连"
+            },
+            "",
+        );
+        source.set_tooltip_text(Some("下载源设置"));
+        let ui = self.clone();
+        source.connect_clicked(move |_|{
+            let (w,body,foot,error)=window(&ui.win,"下载源设置",530);
+            let cfg=ui.lib.borrow().config.clone();
+            let choose=gtk::DropDown::from_strings(&["GitHub 直连","自定义镜像"]);
+            choose.set_selected(u32::from(cfg.mirror_enabled));
+            body.append(&choose);
+            let (r,link)=input("镜像加速地址",&cfg.mirror,"https://mirror.example/ 或 https://mirror.example/{url}",None);
+            r.set_sensitive(cfg.mirror_enabled);
+            body.append(&r);
+            body.append(&wrapped("镜像只代理安装包。版本列表和校验值仍来自 GitHub。请输入可信的 HTTPS 前缀，或用 {url} 代表完整下载地址。保存后对新下载及续传生效。","muted"));
+            choose.connect_selected_notify(move |d|r.set_sensitive(d.selected()==1));
+            let ok=buttons(&foot,"保存下载源");
+            let ui=ui.clone();
+            ok.connect_clicked(move|b|{
+                let enabled=choose.selected()==1;
+                let prefix=link.text().trim().to_string();
+                if enabled {if let Err(e)=offline::mirrored(&prefix,"https://github.com/owner/repo"){complain(&error,&e);return}}
+                if ui.update(|db|{db.config.mirror_enabled=enabled;db.config.mirror=prefix}) {
+                    parent(b).close();ui.render();ui.notify("下载源已保存。")
+                }
+            });
+            w.present()
+        });
+        head.append(&source);
+        let button = action(
+            if self.runtimes.importing.get() {
+                "安装中…"
+            } else {
+                "导入 Proton"
+            },
+            "chosen",
+        );
+        button.set_sensitive(!self.runtimes.importing.get());
+        let ui = self.clone();
+        button.connect_clicked(move |_|{
+            let (w,body,foot,error)=window(&ui.win,"从本地安装 Proton",540);
+            let (r,path)=input("运行器压缩包","","选择 .tar.gz、.tar.xz、.tar.zst 等文件",Some(false));
+            body.append(&r);
+            let (r,sha)=input("SHA-256 · 可选","","可粘贴发布者提供的 64 位校验值",None);
+            body.append(&r);
+            body.append(&wrapped("仅安装可信来源的运行器。留空时只计算摘要，无法核对来源。安装不会执行包内程序、覆盖同名版本或更改默认设置。","muted"));
+            let ok=buttons(&foot,"安装到星屿");
+            let ui=ui.clone();
+            ok.connect_clicked(move |b|{
+                let file=PathBuf::from(path.text().trim());
+                if !file.is_absolute()||!file.is_file(){complain(&error,"请选择本地压缩包。");return}
+                if ui.runtimes.importing.replace(true){return}
+                let sha=sha.text().to_string();
+                let ui=ui.clone();
+                let root=ui.root.clone();
+                parent(b).close();
+                ui.runtimes.imported.take();
+                ui.render();
+                glib::spawn_future_local(async move {
+                    let res=gio::spawn_blocking(move||offline::install(&root,&file,&sha)).await.unwrap_or_else(|_|Err("安装任务异常结束。".into()));
+                    ui.runtimes.importing.set(false);
+                    if res.is_ok() {ui.runtimes.section.set(Section::Installed);ui.notify("已安装本地 Proton，可在本机已安装中设为默认。")}
+                    else {ui.notify("本地安装失败，请查看运行环境。")}
+                    ui.runtimes.imported.replace(Some(res));
+                    if ui.tab.get()==PAGE {ui.search.set_text("");ui.render()}
+                });
+            });
+            w.present()
+        });
+        head.append(&button);
+    }
 }

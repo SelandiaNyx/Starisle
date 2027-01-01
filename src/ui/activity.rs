@@ -30,6 +30,11 @@ impl Ui {
         let header = h(10);
         header.append(&txt("启动日志", "h2"));
         header.append(&space());
+        let diag = btn("", "启动诊断", "chosen", 0);
+        let ui = self.clone();
+        let target = g.clone();
+        diag.connect_clicked(move |b| ui.diagnose(&target, &parent(b)));
+        header.append(&diag);
         let file = launch::log_path(&self.root, g);
         let copy = btn("", "复制路径", "", 0);
         let path = file.clone();

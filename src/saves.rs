@@ -333,7 +333,7 @@ fn load(root: &Path, game: &Game, key: &str) -> Res<(Snapshot, Vec<u8>)> {
     if catalog::fingerprint(&data) != key {
         return Err("本地备份索引校验失败。".into());
     }
-    let s: Snapshot = serde_json::from_slice(&data).map_err(err)?;
+    let mut s: Snapshot = serde_json::from_slice(&data).map_err(err)?;
     if s.game_id != game.id
         || s.files.is_empty()
         || s.files.iter().any(|f| {
@@ -345,6 +345,28 @@ fn load(root: &Path, game: &Game, key: &str) -> Res<(Snapshot, Vec<u8>)> {
     {
         return Err("备份记录与当前游戏不匹配。".into());
     }
+    // Verify the original bytes first. A launcher-managed move only changes
+    // the active restore destinations, never the on-disk history.
+    let relocate = |path: &mut PathBuf| {
+        crate::storage::data::relocate(root, path);
+        if let Some(current) = game.exe.parent() {
+            for old in game.past_dirs.iter().rev() {
+                if path.starts_with(old) {
+                    crate::storage::rebase(path, old, current);
+                    break;
+                }
+            }
+        }
+    };
+    relocate(&mut s.exe);
+    if let Some(p) = s.custom.as_mut() {
+        relocate(p)
+    }
+    for f in &mut s.files {
+        relocate(&mut f.dir);
+        relocate(&mut f.base);
+    }
+    crate::storage::data::relocate(root, &mut s.location.dir);
     Ok((s, data))
 }
 fn records(root: &Path, g: &Game) -> Res<(Vec<Record>, usize)> {

@@ -434,6 +434,32 @@ fn executable_icon_precedes_sidecar_and_nw_packed_game_is_skipped() {
 
 use crate::sharing;
 #[test]
+fn game_move_materializes_shared_objects_before_copy() {
+    use crate::storage::{moves, Root};
+    let Temp(ref root) = Temp::make();
+    let base = root.join("data");
+    fs::create_dir(&base).unwrap();
+    let src = root.join("old/game");
+    let dst = root.join("disk");
+    fs::create_dir(&dst).unwrap();
+    let g = mv(&base, src.to_str().unwrap(), "1.6.2");
+    let mut db = Library {
+        games: vec![g.clone()],
+        ..Library::default()
+    };
+    let to = Root::add(&dst, &base, &db).unwrap();
+    db.config.roots.push(to.clone());
+    let path = "www/js/rpg_core.js";
+    let original = fs::read(src.join(path)).unwrap();
+    let plan = sharing::scan(&base, &db.games).remove(0).plan.unwrap();
+    sharing::reclaim(&base, &db.games, &g, &plan).unwrap();
+    assert!(fs::read(src.join(path)).unwrap().is_empty());
+    let moved = moves::prepare(&base, &db, &g.id, &to).unwrap();
+    assert_eq!(fs::read(src.join(path)).unwrap(), original);
+    assert_eq!(fs::read(dst.join("game").join(path)).unwrap(), original);
+    assert!(!sharing::managed(&base, &moved.game));
+}
+#[test]
 fn shared_files_survive_reload_and_restore_metadata() {
     let Temp(ref root) = Temp::make();
     let g = mv(root, "game", "1.5.0");
@@ -728,6 +754,8 @@ fn upgrade_copies_only_chosen_files_and_always_keeps_stats() {
     let Temp(ref root) = Temp::make();
     let mut old = win_game(root, "Demo 0.9.3");
     let new = win_game(root, "Demo 1.0.0");
+    old.tags = vec!["冒险".into()];
+    old.collections = vec!["周末游戏".into()];
     old.seconds = 320;
     old.last_play = 321;
     old.sessions = 3;
@@ -773,6 +801,8 @@ fn upgrade_copies_only_chosen_files_and_always_keeps_stats() {
     assert_eq!(keep.display.mode, Mode::Fullscreen);
     assert_eq!(launch::prefix(root, &keep), launch::prefix(root, &old));
     let clean = upgrade::replace(root, old.clone(), new, &Choices::default());
+    assert_eq!(clean.tags, old.tags);
+    assert_eq!(clean.collections, old.collections);
     assert_eq!(clean.runner, Runner::Proton);
     assert!(clean.args.is_empty());
     assert_eq!(clean.display.mode, Mode::Default);

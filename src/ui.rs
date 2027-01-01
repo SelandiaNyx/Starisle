@@ -17,6 +17,8 @@ use std::{
 mod activity;
 mod center;
 mod dialogs;
+mod disks;
+mod insights;
 mod runtime_ui;
 mod save_ui;
 mod space;
@@ -50,6 +52,8 @@ pub struct Ui {
     storing: Cell<bool>,
     runtimes: runtime_ui::Hub,
     saves: save_ui::Hub,
+    drives: disks::Hub,
+    facet: RefCell<Option<(bool, String)>>,
     checking: Cell<bool>,
     reports: RefCell<Option<Vec<crate::sharing::Report>>>,
     indexing: Cell<bool>,
@@ -210,7 +214,7 @@ fn art(g: Option<&Game>, height: i32, hero: bool) -> gtk::Overlay {
         }
     }
     let ic = g.filter(|_| cover.is_none()).and_then(|g| {
-        let cached = crate::catalog::icon_path(&crate::model::data_root(), g);
+        let cached = crate::catalog::icon_path(&crate::storage::data::icon_base(), g);
         if cached.exists() {
             Pixbuf::from_file_at_scale(cached, 320, 320, true).ok()
         } else {
@@ -333,6 +337,8 @@ impl Ui {
             storing: Cell::new(false),
             runtimes: runtime_ui::Hub::default(),
             saves: Default::default(),
+            drives: Default::default(),
+            facet: Default::default(),
             reports: RefCell::new(None),
             indexing: Cell::new(false),
             refreshing_versions: Cell::new(false),
@@ -362,6 +368,12 @@ impl Ui {
             glib::Propagation::Proceed
         });
         ui.build();
+        ui.watch_roots();
+        match std::env::var("STARISLE_PAGE").as_deref() {
+            Ok("disks") => ui.open_tool(10),
+            Ok("stats") => ui.open_tool(11),
+            _ => {}
+        }
         ui.refresh_versions();
         ui.extract_games(false);
         if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "sharing") {
@@ -534,14 +546,14 @@ impl Ui {
     }
     fn sidebar(self: &App, db: &Library) {
         clear(&self.side);
-        let nav = v(4);
-        margins(&nav, 14, 12);
+        let nav = v(2);
+        margins(&nav, 14, 7);
         nav.set_vexpand(true);
         for (i, (ic, label)) in TABS.iter().enumerate() {
             if i == 0 || i == 3 {
                 let head = txt(if i == 0 { "游戏库" } else { "启动方式" }, "sideheading");
                 if i == 3 {
-                    head.set_margin_top(16)
+                    head.set_margin_top(7)
                 }
                 nav.append(&head)
             }
@@ -576,6 +588,7 @@ impl Ui {
             let ui = self.clone();
             b.connect_clicked(move |_| {
                 ui.tab.set(i);
+                ui.facet.take();
                 ui.active.borrow_mut().clear();
                 ui.search.set_text("");
                 ui.reset()
@@ -583,7 +596,7 @@ impl Ui {
             nav.append(&b)
         }
         let label = txt("工具", "sideheading");
-        label.set_margin_top(16);
+        label.set_margin_top(7);
         nav.append(&label);
         let center = Button::new();
         center.add_css_class("nav");
@@ -632,6 +645,7 @@ impl Ui {
         nav.append(&share);
         nav.append(&self.runtime_nav());
         nav.append(&self.save_nav());
+        self.extra_navigation(&nav);
         let bottom = v(10);
         bottom.set_valign(Align::End);
         bottom.set_vexpand(true);
@@ -666,8 +680,16 @@ impl Ui {
             } else if self.tab.get() == 6 {
                 "搜索组件、版本或游戏"
             } else {
-                "搜索游戏或引擎"
+                "搜索游戏、引擎、标签或合集"
             }));
+        if self.tab.get() == 10 {
+            self.disks_page(&db, &query);
+            return;
+        }
+        if self.tab.get() == 11 {
+            self.stats_page(&db, &query);
+            return;
+        }
         if self.tab.get() == save_ui::PAGE {
             self.save_page(&db, &query);
             return;
@@ -684,15 +706,37 @@ impl Ui {
             self.center(&db, &query);
             return;
         }
+        if self.facet.borrow().as_ref().is_some_and(|(set, name)| {
+            !db.games.iter().any(|g| {
+                if *set {
+                    g.collections.contains(name)
+                } else {
+                    g.tags.contains(name)
+                }
+            })
+        }) {
+            self.facet.take();
+        }
         let mut games: Vec<&Game> = db
             .games
             .iter()
             .rev()
             .filter(|g| {
                 meets(g, self.tab.get())
+                    && self.facet.borrow().as_ref().is_none_or(|(set, value)| {
+                        if *set {
+                            g.collections.contains(value)
+                        } else {
+                            g.tags.contains(value)
+                        }
+                    })
                     && (query.is_empty()
                         || g.title.to_lowercase().contains(&query)
                         || g.display_title().to_lowercase().contains(&query)
+                        || g.tags
+                            .iter()
+                            .chain(&g.collections)
+                            .any(|s| s.to_lowercase().contains(&query))
                         || g.engine.to_lowercase().contains(&query))
             })
             .collect();
@@ -724,6 +768,7 @@ impl Ui {
         head.append(&txt(name, "h1"));
         head.append(&txt(&games.len().to_string(), "tag"));
         head.append(&space());
+        self.filter_facet(&db, &head);
         if self.tab.get() != 2 {
             let order =
                 gtk::DropDown::from_strings(&["最近导入", "名称排序", "最近游玩", "游玩时长"]);
@@ -1108,7 +1153,7 @@ impl Ui {
                     ui.runtimes.live.borrow_mut().remove(&game.id);
                     ui.running.borrow_mut().remove(&game.id);
                     ui.render();
-                    ui.problem("无法启动游戏", &e);
+                    ui.launch_problem(&game, &e);
                 }
             }
         });
@@ -1149,8 +1194,8 @@ impl Ui {
                     return glib::ControlFlow::Continue;
                 }
                 Ok(Some(s)) if s.success() => {}
-                _ => ui.problem(
-                    "游戏已异常退出",
+                _ => ui.launch_problem(
+                    &game,
                     &format!(
                         "可在游戏设置中查看启动日志。\n{}",
                         launch::log_path(&ui.root, &game).display()

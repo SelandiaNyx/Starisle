@@ -1,5 +1,6 @@
 mod archive;
 mod catalog;
+mod diagnostics;
 mod display;
 mod game_version;
 mod icons;
@@ -11,10 +12,19 @@ mod runtimes;
 mod saves;
 mod services;
 mod sharing;
+mod storage;
 mod ui;
 mod upgrade;
 use gtk::{gio, glib, prelude::*};
 fn main() -> glib::ExitCode {
+    if let Some(ok) = storage::data::command() {
+        return if ok {
+            glib::ExitCode::SUCCESS
+        } else {
+            glib::ExitCode::FAILURE
+        };
+    }
+    let guard = std::cell::RefCell::new(None);
     let app = gtk::Application::builder()
         .application_id("io.starisle.Launcher")
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
@@ -37,9 +47,20 @@ fn main() -> glib::ExitCode {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        let root = model::data_root();
-        match model::Library::load(&root) {
-            Ok(db) => {
+        let anchor = model::anchor();
+        let result = (|| {
+            let primary = storage::data::lock(&anchor)?;
+            let path = storage::data::current(&anchor)?;
+            let secondary = if path != anchor {
+                Some(storage::data::lock(&path)?)
+            } else {
+                None
+            };
+            guard.replace(Some((primary, secondary)));
+            model::Library::load(&path).map(|db| (path, db))
+        })();
+        match result {
+            Ok((root, db)) => {
                 current.replace(Some(ui::Ui::new(app, root, db)));
             }
             Err(e) => {
@@ -50,7 +71,7 @@ fn main() -> glib::ExitCode {
                     .build();
                 let label = gtk::Label::new(Some(&format!(
                     "无法读取游戏库，已保留原文件。\n{}\n{e}",
-                    root.display()
+                    anchor.display()
                 )));
                 label.set_wrap(true);
                 label.set_margin_top(30);

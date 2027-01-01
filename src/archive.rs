@@ -14,6 +14,12 @@ use std::{
 
 #[link(name = "archive")]
 unsafe extern "C" {
+    fn archive_read_support_format_tar(a: *mut c_void) -> c_int;
+    fn archive_read_support_filter_gzip(a: *mut c_void) -> c_int;
+    fn archive_read_support_filter_xz(a: *mut c_void) -> c_int;
+    fn archive_read_support_filter_zstd(a: *mut c_void) -> c_int;
+    fn archive_read_support_filter_bzip2(a: *mut c_void) -> c_int;
+    fn archive_entry_symlink(e: *mut c_void) -> *const c_char;
     fn archive_read_new() -> *mut c_void;
     fn archive_read_support_format_zip(a: *mut c_void) -> c_int;
     fn archive_read_support_format_7zip(a: *mut c_void) -> c_int;
@@ -143,6 +149,16 @@ impl Drop for Utf8Locale {
     }
 }
 fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
+    unpack(file, dest, false)
+}
+// Runner archives have relative links. Defer creating every link until all writes
+// have finished. The game extraction path still rejects all links.
+pub fn proton(file: &Path, dir: &Path) -> Res<()> {
+    unpack(file, Some(dir), true).map(|_| ())
+}
+fn unpack(file: &Path, dest: Option<&Path>, runner: bool) -> Res<Vec<(PathBuf, bool)>> {
+    let max = if runner { 16 } else { 128 } * 1024u64 * 1024 * 1024;
+    let mut links: Vec<(PathBuf, PathBuf, bool)> = vec![];
     let mut found = vec![];
     let _locale = Utf8Locale::enter();
     let mut declared = 0u64;
@@ -155,6 +171,13 @@ fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
             return Err("无法初始化 libarchive".into());
         }
         let r = Reader(handle);
+        if runner {
+            archive_read_support_filter_gzip(handle);
+            archive_read_support_filter_bzip2(handle);
+            archive_read_support_filter_xz(handle);
+            archive_read_support_filter_zstd(handle);
+            archive_read_support_format_tar(handle);
+        }
         archive_read_support_format_zip(handle);
         archive_read_support_format_7zip(handle);
         archive_read_support_format_rar(handle);
@@ -167,7 +190,25 @@ fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
         for _ in 0..200000 {
             let mut ent = std::ptr::null_mut();
             match archive_read_next_header(handle, &mut ent) {
-                1 => return Ok(found),
+                1 => {
+                    if let Some(dir) = dest {
+                        links.sort_by_key(|l| !l.2);
+                        for (path, target, hard) in links {
+                            fs::create_dir_all(path.parent().ok_or("链接路径无效")?)
+                                .map_err(err)?;
+                            if hard {
+                                let src = dir.join(target);
+                                if !src.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                                    return Err("硬链接目标无效".into());
+                                }
+                                fs::hard_link(src, path).map_err(err)?;
+                            } else {
+                                std::os::unix::fs::symlink(target, path).map_err(err)?;
+                            }
+                        }
+                    }
+                    return Ok(found);
+                }
                 0 if !ent.is_null() => {}
                 _ => return Err(r.error()),
             }
@@ -180,15 +221,49 @@ fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
                     .to_str()
                     .map_err(|_| "文件名编码不支持，请先用解压工具解压。")?,
             )?;
-            if !archive_entry_hardlink(ent).is_null() {
-                return Err("压缩包包含硬链接，请检查后手动导入。".into());
+            let hard = archive_entry_hardlink(ent);
+            let sym = archive_entry_symlink(ent);
+            if !hard.is_null() || !sym.is_null() {
+                if !runner {
+                    return Err("压缩包包含链接，请检查后手动导入。".into());
+                }
+                let target = PathBuf::from(
+                    CStr::from_ptr(if hard.is_null() { sym } else { hard })
+                        .to_str()
+                        .map_err(err)?,
+                );
+                if target.is_absolute()
+                    || target.as_os_str().is_empty()
+                    || (!hard.is_null() && target.components().any(|x| x == Component::ParentDir))
+                {
+                    return Err("压缩包的链接指向外部。".into());
+                }
+                let mut depth = rel
+                    .parent()
+                    .ok_or("无效链接")?
+                    .components()
+                    .filter(|c| matches!(c, Component::Normal(_)))
+                    .count();
+                for c in target.components() {
+                    match c {
+                        Component::ParentDir => depth = depth.checked_sub(1).ok_or("链接越界")?,
+                        Component::Normal(_) => depth += 1,
+                        _ => {}
+                    }
+                }
+                links.push((
+                    dest.ok_or("需要安装目录")?.join(rel),
+                    target,
+                    !hard.is_null(),
+                ));
+                continue;
             }
             if archive_entry_is_encrypted(ent) > 0 {
                 return Err("加密压缩包需要先手动解压".into());
             }
             declared = declared.saturating_add(archive_entry_size(ent).max(0) as u64);
-            if declared > 128 * 1024 * 1024 * 1024 {
-                return Err("解压数据超过 128 GiB 限制。".into());
+            if declared > max {
+                return Err(format!("解压数据超过 {} GiB 限制。", max >> 30));
             }
             let rel: PathBuf = rel
                 .components()
@@ -220,8 +295,8 @@ fn walk(file: &Path, dest: Option<&Path>) -> Res<Vec<(PathBuf, bool)>> {
                     break;
                 }
                 total += n as u64;
-                if total > 128 * 1024 * 1024 * 1024 {
-                    return Err("解压数据超过 128 GiB 限制。".into());
+                if total > max {
+                    return Err(format!("解压数据超过 {} GiB 限制。", max >> 30));
                 }
                 f.write_all(&buffer[..n as usize]).map_err(err)?;
             }

@@ -208,24 +208,31 @@ impl Ui {
                 let settings = settings.clone();
                 let task = task.clone();
                 let g = game.clone();
-                let res = gio::spawn_blocking(move || match task.as_ref() {
-                    Task::Backup(reason) => {
-                        saves::backup(&root, &g, &settings, *reason).map(|opt| {
-                            opt.map(|r| {
-                                format!(
-                                    "{}完成，{} 个文件 · {}",
-                                    reason.title(),
-                                    r.count,
-                                    size(r.bytes)
-                                )
-                            })
-                        })
+                let config = ui.lib.borrow().config.clone();
+                let res = gio::spawn_blocking(move || {
+                    crate::storage::data::ensure_active(&root)?;
+                    if matches!(task.as_ref(), Task::Backup(_) | Task::Restore(_)) {
+                        config.check_game_disk(&g.exe)?;
                     }
-                    Task::Restore(key) => saves::restore(&root, &g, &settings, key).map(Some),
-                    Task::Delete(keys) => saves::delete_selected(&root, &g, keys)
-                        .map(|n| Some(format!("已删除 {n} 份历史备份。"))),
-                    Task::Trim(keys) => saves::prune(&root, &g, &settings, Some(keys))
-                        .map(|n| Some(format!("已清理 {n} 份超额自动备份。"))),
+                    match task.as_ref() {
+                        Task::Backup(reason) => {
+                            saves::backup(&root, &g, &settings, *reason).map(|opt| {
+                                opt.map(|r| {
+                                    format!(
+                                        "{}完成，{} 个文件 · {}",
+                                        reason.title(),
+                                        r.count,
+                                        size(r.bytes)
+                                    )
+                                })
+                            })
+                        }
+                        Task::Restore(key) => saves::restore(&root, &g, &settings, key).map(Some),
+                        Task::Delete(keys) => saves::delete_selected(&root, &g, keys)
+                            .map(|n| Some(format!("已删除 {n} 份历史备份。"))),
+                        Task::Trim(keys) => saves::prune(&root, &g, &settings, Some(keys))
+                            .map(|n| Some(format!("已清理 {n} 份超额自动备份。"))),
+                    }
                 })
                 .await
                 .unwrap_or_else(|_| Err("存档任务意外停止，请检查磁盘。".into()));

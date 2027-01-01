@@ -295,6 +295,8 @@ fn carry_stats(old: &Game, new: &mut Game) {
     new.seconds = old.seconds;
     new.sessions = old.sessions;
     new.favorite = old.favorite;
+    new.tags.clone_from(&old.tags);
+    new.collections.clone_from(&old.collections);
 }
 pub fn switch(current: &mut Game, index: usize) -> Res<()> {
     if current.previous.get(index).is_none_or(|g| !g.exe.is_file()) {

@@ -79,7 +79,12 @@ pub(super) fn buttons(foot: &Row, ok: &str) -> Button {
     foot.append(&b);
     b
 }
-fn input(title: &str, value: &str, hint: &str, picker: Option<bool>) -> (Row, gtk::Entry) {
+pub(super) fn input(
+    title: &str,
+    value: &str,
+    hint: &str,
+    picker: Option<bool>,
+) -> (Row, gtk::Entry) {
     let f = v(6);
     let entry = gtk::Entry::new();
     entry.set_text(value);
@@ -308,7 +313,7 @@ impl Ui {
     pub(crate) fn inspect(self: &App, p: PathBuf) {
         self.scan_source(p, true)
     }
-    fn scan_source(self: &App, p: PathBuf, allow_game_dir: bool) {
+    pub(super) fn scan_source(self: &App, p: PathBuf, allow_game_dir: bool) {
         if self.storing.get() || self.busy.replace(true) {
             self.notify("已有导入任务正在进行。");
             return;
@@ -320,7 +325,14 @@ impl Ui {
             .games
             .iter()
             .flat_map(|g| std::iter::once(g).chain(&g.previous))
-            .map(|g| (g.exe.clone(), g.origin.clone()))
+            .flat_map(|g| {
+                std::iter::once((g.exe.clone(), g.origin.clone())).chain(
+                    g.past_dirs
+                        .iter()
+                        .filter(|_| !allow_game_dir)
+                        .map(|p| (p.join(".previous-copy"), None)),
+                )
+            })
             .collect::<Vec<_>>();
         let base = self.lib.borrow().config.archives(&self.root);
         let (progress, body, foot, _) = window(&self.win, "正在导入", 480);
@@ -816,12 +828,12 @@ impl Ui {
                 return;
             }
             let cfg = Config {
-                download_connections: ui.lib.borrow().config.download_connections,
                 prefer_wine: default_runner.selected() == 1,
                 wine: val(&wine),
                 umu: val(&umu),
                 proton: val(&proton),
                 archive_dir,
+                ..ui.lib.borrow().config.clone()
             };
             if ui.update(|db| db.config = cfg) {
                 parent(b).close();
@@ -837,6 +849,10 @@ impl Ui {
         self.edit_at(game, new, stage, "general")
     }
     pub(super) fn edit_at(self: &App, game: Game, new: bool, stage: Packed, tab: &str) {
+        if self.storing.get() {
+            self.notify("正在处理文件，请完成后再修改游戏设置。");
+            return;
+        }
         let (w, body, foot, error) =
             window(&self.win, if new { "添加游戏" } else { "游戏设置" }, 610);
         let tabs = gtk::Stack::new();
@@ -920,6 +936,20 @@ impl Ui {
         );
         note.set_selectable(true);
         body.append(&note);
+        let (r, tags) = input(
+            "分类标签",
+            &game.tags.join("，"),
+            "例如 角色扮演，中文，待通关",
+            None,
+        );
+        body.append(&r);
+        let (r, collections) = input(
+            "游戏合集",
+            &game.collections.join("，"),
+            "可加入多个合集，用逗号分隔",
+            None,
+        );
+        body.append(&r);
         let (row, exe) = input(
             "启动文件",
             &game.exe.to_string_lossy(),
@@ -1119,12 +1149,18 @@ impl Ui {
         );
         let ui = self.clone();
         b.connect_clicked(move |b| {
+            if ui.storing.get() {
+                complain(&error, "请等待文件任务完成。");
+                return;
+            }
             if !new && ui.saves.locked(&game.id) {
                 complain(&error, "请等待此游戏的存档任务完成。");
                 return;
             }
             let mut g = game.clone();
             g.title = val(&title);
+            g.tags = super::insights::labels(&val(&tags));
+            g.collections = super::insights::labels(&val(&collections));
             g.exe = PathBuf::from(val(&exe));
             g.runner = pick.get();
             use crate::display::Mode;

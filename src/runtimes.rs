@@ -10,10 +10,12 @@ use std::{
 };
 use uuid::Uuid;
 pub mod inventory;
+pub mod offline;
 mod transfer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
+    Local,
     Ge,
     UmuProton,
     Dw,
@@ -95,6 +97,7 @@ impl Kind {
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::Local => "Local-Proton",
             Self::Ge => "GE-Proton",
             Self::UmuProton => "UMU-Proton",
             Self::Dw => "DW-Proton",
@@ -111,6 +114,7 @@ impl Kind {
     }
     pub fn repo(self) -> &'static str {
         match self {
+            Self::Local => "",
             Self::Ge => "GloriousEggroll/proton-ge-custom",
             Self::UmuProton => "Open-Wine-Components/umu-proton",
             Self::Dw => "dawn-winery/dwproton-mirror",

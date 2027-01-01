@@ -181,13 +181,13 @@ fn make(p: &Path, r: Runner, engine: String) -> Game {
     g.detect_version();
     g
 }
-fn is_pack(path: &Path) -> bool {
+pub(crate) fn is_pack(path: &Path) -> bool {
     matches!(ext(path).as_str(), "zip" | "7z" | "rar")
 }
 
 // A game directory contributes only its immediate executables. Engine probes
 // can still read known metadata paths such as www/js/rpg_core.js.
-fn local_choices(folder: &Path) -> Res<Vec<Game>> {
+pub(crate) fn local_choices(folder: &Path) -> Res<Vec<Game>> {
     let mut found = vec![];
     for item in fs::read_dir(folder).map_err(err)? {
         let item = item.map_err(err)?;

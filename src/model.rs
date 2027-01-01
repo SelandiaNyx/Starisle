@@ -17,7 +17,7 @@ pub fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-pub fn data_root() -> PathBuf {
+pub fn anchor() -> PathBuf {
     if let Some(dir) = env::var_os("STARISLE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -77,6 +77,12 @@ pub struct Game {
     pub proton: String,
     pub prefix: PathBuf,
     pub favorite: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub past_dirs: Vec<PathBuf>,
     pub last_play: u64,
     pub seconds: u64,
     pub sessions: u64,
@@ -123,6 +129,9 @@ impl Connections {
 #[serde(default)]
 pub struct Config {
     pub download_connections: Connections,
+    pub mirror: String,
+    pub mirror_enabled: bool,
+    pub roots: Vec<crate::storage::Root>,
     pub prefer_wine: bool,
     pub wine: String,
     pub umu: String,
@@ -164,8 +173,18 @@ impl Default for Library {
 impl Library {
     pub fn load(root: &Path) -> Res<Self> {
         let path = root.join("library.json");
+        let mut legacy = None;
         let mut lib: Library = match fs::read(&path) {
-            Ok(data) => serde_json::from_slice(&data).map_err(err)?,
+            Ok(data) => {
+                let db = serde_json::from_slice(&data).map_err(err)?;
+                if !data
+                    .windows(b"\"mirror_enabled\"".len())
+                    .any(|w| w == b"\"mirror_enabled\"")
+                {
+                    legacy = Some(data)
+                }
+                db
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => return Err(err(e)),
         };
@@ -178,6 +197,15 @@ impl Library {
                 .any(|g| Uuid::parse_str(&g.id).is_err() || !ids.insert(&g.id))
         {
             return Err("游戏库版本不兼容或编号无效，原文件已保留。".into());
+        }
+        if let Some(bytes) = legacy {
+            let copy = root.join("library.before-1.0.json");
+            if !copy.try_exists().map_err(err)? {
+                let mut f = fs::File::create_new(copy).map_err(err)?;
+                f.write_all(&bytes)
+                    .and_then(|_| f.sync_all())
+                    .map_err(err)?;
+            }
         }
         if lib.version == 1 {
             // Keep a byte-for-byte copy before saving any newly detected metadata.
@@ -214,12 +242,14 @@ impl Library {
         fs::File::open(root).and_then(|f| f.sync_all()).map_err(err)
     }
     pub fn save(&self, root: &Path) -> Res<()> {
+        crate::storage::data::ensure_active(root)?;
         fs::create_dir_all(root).map_err(err)?;
         let tmp = root.join(format!("{}.tmp", Uuid::new_v4()));
         let mut f = fs::File::create_new(&tmp).map_err(err)?;
         f.write_all(&serde_json::to_vec_pretty(self).map_err(err)?)
             .and_then(|_| f.sync_all())
             .and_then(|_| fs::rename(&tmp, root.join("library.json")))
+            .and_then(|_| fs::File::open(root)?.sync_all())
             .map_err(err)
     }
 }

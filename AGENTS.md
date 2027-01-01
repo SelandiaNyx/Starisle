@@ -14,6 +14,12 @@
 
 运行环境的下载和续传见 src/runtimes/transfer.rs。分段缓存以安装包的 SHA-256 区分，位于 runners/ 下对应分支的 .partial-* 目录。请勿在公开报告里附上含临时访问参数的下载地址。
 
+## 多硬盘和迁移排查
+
+先使用 `./starisle --check-data` 检查。数据迁移后从最初目录的 .starisle-location.json 定位当前数据目录。核对 .starisle-data、游戏盘的 .starisle-library 标记以及硬盘实际挂载位置。不得把旧副本误认为最新进度。不要手动修改历史存档索引，恢复时按旧数据目录和 past_dirs 解析路径。
+
+目录监控和文件任务入口位于 src/ui/disks.rs。复制、校验和切换见 src/storage/moves.rs 与 data.rs，通用去重和清理见 dedup.rs 与 clean.rs。诊断包导出代码在 src/diagnostics.rs。测试使用隔离的 STARISLE_HOME 和临时游戏总目录。需要验证写时复制时将 TMPDIR 指向支持去重的测试盘并设置 STARISLE_REQUIRE_COW=1。
+
 ## 构建和验证
 
 ```bash

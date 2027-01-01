@@ -1,0 +1,24 @@
+pkgname=starisle
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='星屿 GTK 4 launcher for local Linux, Wine and Proton games'
+arch=('x86_64')
+url='https://github.com/SelandiaNyx/Starisle'
+depends=('gtk4' 'glibc' 'gcc-libs' 'libarchive' 'coreutils' 'curl')
+optdepends=('bubblewrap: component sharing and NW.js display settings'
+            'gamescope: fullscreen and custom resolution'
+            'wine: Wine games'
+            'umu-launcher: Proton games')
+options=('!strip' '!debug')
+source=('starisle' 'io.starisle.Launcher.desktop' 'starisle.png' 'README.md' 'COMPATIBILITY.md')
+screenshots=(batch.png center.png dedup.png disks.png display.png game-version.png preview.png runtimes.png saves.png sharing.png stats.png versions.png)
+source+=("${screenshots[@]}")
+sha256sums=()
+package() {
+    install -Dm755 starisle "$pkgdir/usr/bin/starisle"
+    install -Dm644 io.starisle.Launcher.desktop "$pkgdir/usr/share/applications/io.starisle.Launcher.desktop"
+    install -Dm644 starisle.png "$pkgdir/usr/share/icons/hicolor/192x192/apps/io.starisle.Launcher.png"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/starisle/README.md"
+    install -Dm644 COMPATIBILITY.md "$pkgdir/usr/share/doc/starisle/COMPATIBILITY.md"
+    install -m644 "${screenshots[@]}" "$pkgdir/usr/share/doc/starisle/"
+}

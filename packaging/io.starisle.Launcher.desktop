@@ -1,0 +1,15 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Starisle
+Name[zh_CN]=星屿
+GenericName=Game Launcher
+GenericName[zh_CN]=游戏启动器
+Comment=Organize local games, Proton and saved games
+Comment[zh_CN]=管理游戏、运行环境和存档
+Exec=starisle %f
+Icon=io.starisle.Launcher
+Terminal=false
+Categories=Game;
+StartupNotify=true
+StartupWMClass=io.starisle.Launcher

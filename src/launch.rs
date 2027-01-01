@@ -174,6 +174,8 @@ pub fn start(
     components: &dyn ComponentProvider,
     storage: &dyn SharedStorage,
 ) -> Res<(Child, Prepared)> {
+    crate::storage::data::ensure_active(root)?;
+    s.check_game_disk(&g.exe)?;
     let deps = components.resolve(g)?;
     let mut view = storage.prepare(g, &deps)?;
     let cmd = command(g, s, root, &view)?;
