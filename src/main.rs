@@ -12,6 +12,7 @@ mod runtimes;
 mod saves;
 mod services;
 mod sharing;
+mod software;
 mod storage;
 mod ui;
 mod upgrade;
@@ -29,9 +30,13 @@ fn main() -> glib::ExitCode {
         .application_id("io.starisle.Launcher")
         .flags(gio::ApplicationFlags::HANDLES_OPEN)
         .build();
-    let state = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let state = std::rc::Rc::new(std::cell::RefCell::new(None::<std::rc::Rc<ui::Ui>>));
     let current = state.clone();
     app.connect_activate(move |app| {
+        if let Some(ui) = current.borrow().as_ref() {
+            ui::Ui::show_window(ui);
+            return;
+        }
         if let Some(w) = app.active_window() {
             w.present();
             return;
@@ -95,7 +100,14 @@ fn main() -> glib::ExitCode {
             }
         }
     });
-    app.run()
+    let result = app.run();
+    if let Some(path) = ui::restart_path() {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new(path).exec();
+        eprintln!("无法重新启动星屿，{error}");
+        return glib::ExitCode::FAILURE;
+    }
+    result
 }
 
 #[cfg(test)]

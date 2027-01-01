@@ -781,6 +781,8 @@ impl Ui {
     pub(super) fn settings(self: &App) {
         let (w, body, foot, error) = window(&self.win, "启动器设置", 580);
         let cfg = self.lib.borrow().config.clone();
+        let (tray, hide, automatic) = self.desktop_settings(&body, &cfg);
+        body.append(&sep());
         body.append(&wrapped("这里设置默认值。单款游戏的设置优先。", "muted"));
         let default_runner = gtk::DropDown::from_strings(&["Proton", "Wine"]);
         default_runner.set_selected(cfg.prefer_wine as u32);
@@ -828,6 +830,9 @@ impl Ui {
                 return;
             }
             let cfg = Config {
+                disable_tray: !tray.is_active(),
+                exit_on_close: !hide.is_active(),
+                check_launcher_updates: automatic.is_active(),
                 prefer_wine: default_runner.selected() == 1,
                 wine: val(&wine),
                 umu: val(&umu),
@@ -837,7 +842,9 @@ impl Ui {
             };
             if ui.update(|db| db.config = cfg) {
                 parent(b).close();
-                if ui.tab.get() == super::runtime_ui::PAGE {
+                ui.configure_tray();
+                ui.schedule_update_check();
+                if matches!(ui.tab.get(), super::runtime_ui::PAGE | super::updater::PAGE) {
                     ui.render()
                 }
                 ui.notify("启动器设置已保存")

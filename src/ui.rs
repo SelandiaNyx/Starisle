@@ -22,7 +22,10 @@ mod insights;
 mod runtime_ui;
 mod save_ui;
 mod space;
+mod tray;
+mod updater;
 mod updates;
+pub use updater::restart_path;
 const TABS: [(&str, &str); 6] = [
     ("all", "全部游戏"),
     ("heart", "我的收藏"),
@@ -50,6 +53,8 @@ pub struct Ui {
     limit: Cell<usize>,
     busy: Cell<bool>,
     storing: Cell<bool>,
+    tray: tray::Hub,
+    updater: updater::Hub,
     runtimes: runtime_ui::Hub,
     saves: save_ui::Hub,
     drives: disks::Hub,
@@ -335,6 +340,8 @@ impl Ui {
             busy: Cell::new(false),
             checking: Cell::new(false),
             storing: Cell::new(false),
+            tray: Default::default(),
+            updater: Default::default(),
             runtimes: runtime_ui::Hub::default(),
             saves: Default::default(),
             drives: Default::default(),
@@ -346,6 +353,16 @@ impl Ui {
         });
         let weak = Rc::downgrade(&ui);
         ui.win.connect_close_request(move |_| {
+            if let Some(ui) = weak.upgrade() {
+                if ui.tray.ready.get() && !ui.lib.borrow().config.exit_on_close {
+                    ui.win.set_visible(false);
+                    return glib::Propagation::Stop;
+                }
+                if ui.updater.busy.get() {
+                    ui.notify("星屿正在检查或安装更新，请稍后再关闭。");
+                    return glib::Propagation::Stop;
+                }
+            }
             if let Some(ui) = weak.upgrade().filter(|ui| !ui.running.borrow().is_empty()) {
                 ui.notify("游戏运行中，已最小化启动器以继续计时。");
                 ui.win.minimize();
@@ -370,7 +387,10 @@ impl Ui {
         ui.build();
         ui.observe_versions();
         ui.watch_roots();
+        ui.configure_tray();
+        ui.schedule_update_check();
         match std::env::var("STARISLE_PAGE").as_deref() {
+            Ok("updates") => ui.open_tool(updater::PAGE),
             Ok("disks") => ui.open_tool(10),
             Ok("stats") => ui.open_tool(11),
             _ => {}
@@ -651,13 +671,13 @@ impl Ui {
         bottom.set_valign(Align::End);
         bottom.set_vexpand(true);
         bottom.append(&sep());
+        bottom.append(&self.software_button(&db.config));
         let settings = Button::new();
         settings.add_css_class("nav");
         let row = h(11);
         row.append(&icon("settings", 19, 0));
         row.append(&txt("启动器设置", ""));
         row.append(&space());
-        row.append(&txt(concat!("V", env!("CARGO_PKG_VERSION")), "small"));
         settings.set_child(Some(&row));
         let ui = self.clone();
         settings.connect_clicked(move |_| ui.settings());
@@ -683,6 +703,11 @@ impl Ui {
             } else {
                 "搜索游戏、引擎、标签或合集"
             }));
+        self.search.set_sensitive(self.tab.get() != updater::PAGE);
+        if self.tab.get() == updater::PAGE {
+            self.software_page(&db);
+            return;
+        }
         if self.tab.get() == 10 {
             self.disks_page(&db, &query);
             return;

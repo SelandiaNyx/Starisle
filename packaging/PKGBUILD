@@ -1,17 +1,19 @@
 pkgname=starisle
-pkgver=1.1.0
+pkgver=1.2.0
 pkgrel=1
 pkgdesc='星屿 GTK 4 launcher for local Linux, Wine and Proton games'
 arch=('x86_64')
 url='https://github.com/SelandiaNyx/Starisle'
 depends=('gtk4' 'glibc' 'gcc-libs' 'libarchive' 'coreutils' 'curl')
-optdepends=('bubblewrap: component sharing and NW.js display settings'
+optdepends=('git: private GitHub update channel'
+            'openssh: private GitHub update channel'
+            'bubblewrap: component sharing and NW.js display settings'
             'gamescope: fullscreen and custom resolution'
             'wine: Wine games'
             'umu-launcher: Proton games')
 options=('!strip' '!debug')
 source=('starisle' 'io.starisle.Launcher.desktop' 'starisle.png' 'README.md' 'COMPATIBILITY.md')
-screenshots=(batch.png center.png dedup.png disks.png display.png game-version.png preview.png runtime-cleanup.png runtimes.png saves.png sharing.png stats.png versions.png)
+screenshots=(batch.png center.png dedup.png disks.png display.png game-version.png preview.png runtime-cleanup.png runtimes.png saves.png sharing.png stats.png updates.png versions.png)
 source+=("${screenshots[@]}")
 sha256sums=()
 package() {

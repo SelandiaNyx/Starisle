@@ -135,7 +135,7 @@ impl Ui {
             }
         });
     }
-    fn file_busy(&self) -> bool {
+    pub(super) fn file_busy(&self) -> bool {
         self.busy.get()
             || self.storing.get()
             || self.indexing.get()
@@ -143,6 +143,7 @@ impl Ui {
             || self.saves.busy()
             || self.drives.scanning.get()
             || self.refreshing_versions.get()
+            || !self.starting.borrow().is_empty()
             || !self.running.borrow().is_empty()
     }
     fn storage_job(self: &App, job: Job) {
@@ -747,7 +748,7 @@ impl Ui {
         let go = buttons(&foot, "复制并切换位置");
         let ui = self.clone();
         go.connect_clicked(move |b| {
-            if ui.file_busy() || ui.runtimes.downloading() {
+            if ui.file_busy() || ui.runtimes.downloading() || ui.updater.busy.get() {
                 complain(&error, "请先关闭游戏，暂停下载并等待文件任务结束。");
                 return;
             }
