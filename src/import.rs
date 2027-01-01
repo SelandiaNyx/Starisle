@@ -270,10 +270,19 @@ fn packed_games(file: &Path) -> Res<Vec<Game>> {
     Ok(if root.is_empty() { wrapped } else { root })
 }
 
+#[cfg(test)]
 pub fn inspect(
     path: &Path,
     base: &Path,
     existing: &[(PathBuf, Option<(PathBuf, PathBuf)>)],
+) -> Res<Pending> {
+    scan(path, base, existing, false)
+}
+pub fn scan(
+    path: &Path,
+    base: &Path,
+    existing: &[(PathBuf, Option<(PathBuf, PathBuf)>)],
+    allow_game_dir: bool,
 ) -> Res<Pending> {
     let p = path.canonicalize().map_err(err)?;
     if p.to_str().is_none() {
@@ -292,6 +301,17 @@ pub fn inspect(
         .filter_map(|(_, o)| o.as_ref().map(|(file, _)| file.as_path()))
         .collect();
     let mut duplicate = 0;
+    if allow_game_dir && pending.batch {
+        let choices = local_choices(&p)?;
+        if !choices.is_empty() {
+            if known.contains(p.as_path()) {
+                return Err("这个游戏目录已入库。更新时请选解压到另一个目录的新版。".into());
+            }
+            pending.batch = false;
+            pending.add(p, choices);
+            return Ok(pending);
+        }
+    }
     if pending.batch {
         let mut count = 0;
         for item in fs::read_dir(&p).map_err(err)? {
@@ -338,7 +358,7 @@ pub fn inspect(
             .groups
             .sort_by_cached_key(|g| (!g.multiple(), g.title().to_lowercase(), g.source.clone()));
     } else if is_pack(&p) {
-        if archived.contains(p.as_path()) {
+        if !allow_game_dir && archived.contains(p.as_path()) {
             return Err("这个压缩包已经在游戏库中。".into());
         }
         let mut choices = packed_games(&p)?;

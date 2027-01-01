@@ -1,0 +1,21 @@
+# 星屿开发与本地排查
+
+这是 Linux 上的 Rust 和 GTK 4 项目。启动入口在 src/main.rs，组件、共享、运行环境和版本更新分别见 src/catalog.rs、src/sharing.rs、src/runtimes.rs 和 src/upgrade.rs。界面代码在 src/ui.rs 与 src/ui/ 中。
+
+## 排查启动失败
+
+从游戏设置的「记录与版本」复制日志路径。也可在数据目录的 library.json 中按游戏名定位当前版本的 id，读取 logs/ 下的对应 .log 文件。数据目录按 STARISLE_HOME、XDG_DATA_HOME/starisle、~/.local/share/starisle 的次序确定。前两项使用绝对路径。核对 runner、指定的程序、前缀、工作目录、显示模式和共享清单。日志只保留该版本最近一次的输出，再次复现前注意保存。
+
+使用共享功能后，零字节占位文件可能是正常状态。先查看 shares/ 下对应 ID 的清单、组件对象与挂载情况。恢复请使用界面中的「恢复原件」。历史版本保留各自的 ID。沿用的旧前缀可能由多个版本共用。
+
+## 构建和验证
+
+```bash
+cargo fmt --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+cargo build --locked --release
+STARISLE_HOME="$(mktemp -d)" dbus-run-session -- ./target/release/starisle
+```
+
+最后一条命令在独立的临时数据目录和 D-Bus 会话内启动，适合测试导入与更新。使用自建模拟游戏和前缀。Git 仓库只备份软件项目，调试记录、真实游戏、存档、私有配置、前缀、组件仓库与运行器留在用户的数据目录。分享日志前检查用户名、私有路径和参数。

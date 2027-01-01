@@ -62,7 +62,7 @@ pub(super) fn window(
     w.add_controller(key);
     (w, base, foot, error)
 }
-fn complain(label: &Label, msg: &str) {
+pub(super) fn complain(label: &Label, msg: &str) {
     label.set_text(msg);
     label.set_visible(true)
 }
@@ -120,7 +120,10 @@ fn val(e: &gtk::Entry) -> String {
     e.text().trim().to_string()
 }
 fn version_picker(parent: &Row, entry: &gtk::Entry) {
-    let versions = launch::installed_proton();
+    let mut versions = launch::installed_proton();
+    for kind in [crate::runtimes::Kind::Ge, crate::runtimes::Kind::UmuProton] {
+        versions.extend(kind.installed(&data_root()))
+    }
     if versions.is_empty() {
         return;
     }
@@ -207,6 +210,12 @@ impl Ui {
                 "支持 ZIP、7z 和 RAR，保留原压缩包",
                 3,
             ),
+            (
+                "history",
+                "导入单个目录或更新游戏",
+                "选择新版文件夹，匹配后确认保留哪些数据",
+                1,
+            ),
         ]
         .iter()
         .enumerate()
@@ -242,7 +251,14 @@ impl Ui {
             return;
         }
         let d = gtk::FileDialog::builder()
-            .title(["选择存放游戏的上级目录", "选择启动文件", "选择游戏压缩包"][i])
+            .title(
+                [
+                    "选择存放游戏的上级目录",
+                    "选择启动文件",
+                    "选择游戏压缩包",
+                    "选择游戏目录",
+                ][i],
+            )
             .accept_label("选择")
             .build();
         if i == 2 {
@@ -260,7 +276,7 @@ impl Ui {
         let cb = move |choice: Result<gio::File, glib::Error>| match choice {
             Ok(f) => {
                 if let Some(p) = f.path() {
-                    ui.inspect(p)
+                    ui.scan_source(p, i != 0)
                 } else {
                     ui.notify("请选择本地硬盘上的文件。")
                 }
@@ -270,13 +286,16 @@ impl Ui {
                     || e.matches(gtk::DialogError::Cancelled) => {}
             Err(e) => ui.problem("选择失败", &e.to_string()),
         };
-        if i == 0 {
+        if i == 0 || i == 3 {
             d.select_folder(Some(&self.win), gio::Cancellable::NONE, cb)
         } else {
             d.open(Some(&self.win), gio::Cancellable::NONE, cb)
         }
     }
     pub(crate) fn inspect(self: &App, p: PathBuf) {
+        self.scan_source(p, true)
+    }
+    fn scan_source(self: &App, p: PathBuf, allow_game_dir: bool) {
         if self.storing.get() || self.busy.replace(true) {
             self.notify("已有导入任务正在进行。");
             return;
@@ -287,6 +306,7 @@ impl Ui {
             .borrow()
             .games
             .iter()
+            .flat_map(|g| std::iter::once(g).chain(&g.previous))
             .map(|g| (g.exe.clone(), g.origin.clone()))
             .collect::<Vec<_>>();
         let base = self.lib.borrow().config.archives(&self.root);
@@ -308,7 +328,7 @@ impl Ui {
         progress.present();
         let hold = self.win.application().unwrap().hold();
         std::thread::spawn(move || {
-            let _ = tx.send(import::inspect(&p, &base, &existing));
+            let _ = tx.send(import::scan(&p, &base, &existing, allow_game_dir));
         });
         let ui = self.clone();
         glib::timeout_add_local(Duration::from_millis(85), move || {
@@ -337,11 +357,12 @@ impl Ui {
                         }
                     }
                     if !pending.batch && !pending.groups[0].multiple() {
-                        ui.edit(
-                            pending.groups[0].choices.pop().unwrap(),
-                            true,
-                            pending.stage,
-                        )
+                        let game = pending.groups[0].choices.pop().unwrap();
+                        ui.route(
+                            vec![game],
+                            pending.stage.into_iter().collect(),
+                            super::updates::Mode::Single,
+                        );
                     } else {
                         ui.confirm(pending)
                     }
@@ -352,44 +373,11 @@ impl Ui {
         });
     }
     fn finish_import(self: &App, items: Vec<Game>, stage: &RefCell<Packed>) -> bool {
-        self.save_import(items, stage.borrow_mut().as_mut_slice())
-    }
-    fn save_import(self: &App, items: Vec<Game>, stages: &mut [archive::Staging]) -> bool {
-        let count = items.len();
-        if count == 0 {
-            return false;
-        }
-        let id = items[0].id.clone();
-        let mut seen = HashSet::new();
-        let mut packs = HashSet::new();
-        let existing = self.lib.borrow();
-        for g in existing.games.iter() {
-            seen.insert(g.exe.parent());
-            if let Some((src, _)) = &g.origin {
-                packs.insert(src);
-            }
-        }
-        for g in &items {
-            if !seen.insert(g.exe.parent())
-                || g.origin.as_ref().is_some_and(|(src, _)| !packs.insert(src))
-            {
-                self.notify("游戏目录或压缩包已存在，请重新扫描。");
-                return false;
-            }
-        }
-        drop(existing);
-        if !self.update(|db| db.games.extend(items)) {
-            return false;
-        }
-        for s in stages {
-            s.keep()
-        }
-        self.active.replace(id);
-        self.tab.set(0);
-        self.search.set_text("");
-        self.reset();
-        self.notify(&format!("已添加 {count} 款游戏"));
-        self.extract_games(false);
+        self.route(
+            items,
+            stage.take().into_iter().collect(),
+            super::updates::Mode::Selected,
+        );
         true
     }
     fn confirm(self: &App, pending: import::Pending) {
@@ -719,18 +707,17 @@ impl Ui {
                 return;
             }
             w.close();
-            let Ok(mut out) = res else {
+            let Ok(out) = res else {
                 ui.problem("批量导入失败", "解压任务中止。");
                 return;
             };
             let added = out.games.len();
-            if added > 0 && !ui.save_import(out.games, &mut out.stages) {
-                ui.problem("导入失败", "游戏库写入失败，未保留临时解压文件。");
-                return;
+            if added > 0 {
+                ui.route(out.games, out.stages, super::updates::Mode::Selected)
             }
             if !out.errors.is_empty() {
                 ui.problem(
-                    &format!("已导入 {added} 款游戏，部分项目未导入"),
+                    &format!("已读取 {added} 款游戏，部分项目未导入"),
                     &out.errors.join("\n"),
                 )
             }
@@ -822,6 +809,17 @@ impl Ui {
             pane.set_margin_end(8);
             tabs.add_titled(&pane_scroll, Some(key), heading);
         }
+        if !new {
+            let activity = v(12);
+            activity.set_margin_top(6);
+            activity.set_margin_end(8);
+            self.activity(&game, &activity);
+            let scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(&activity)
+                .build();
+            tabs.add_titled(&scroll, Some("activity"), "记录与版本");
+        }
         tabs.set_height_request(364);
         tabs.set_visible_child_name(tab);
         let switch = gtk::StackSwitcher::new();
@@ -831,12 +829,34 @@ impl Ui {
         body.append(&tabs);
         let (mode, preset, width, height) = display_controls(&game, &screen);
         let shared = crate::sharing::managed(&self.root, &game);
+        let archived_shared = game
+            .previous
+            .iter()
+            .any(|p| crate::sharing::managed(&self.root, p));
         if shared {
-            packs.append(&wrapped("这款游戏正在共享文件。原版组件从公共仓库读取。如需移动目录、更新游戏或移出游戏库，请先到「文件共享」恢复。","status"))
+            packs.append(&wrapped(
+                "这款游戏正在共享文件。可从独立目录导入新版。原地更新、移动或移出前请先恢复原件。",
+                "status",
+            ))
         }
         let component_choices = super::center::component_controls(&self.root, &game, &packs);
         let body = base.clone();
-        let archive = RefCell::new(stage);
+        let archive = Rc::new(RefCell::new(stage));
+        if new && !self.lib.borrow().games.is_empty() {
+            let manual = btn("history", "指定旧版…", "", 1);
+            let target = game.clone();
+            let app = self.clone();
+            let packed = archive.clone();
+            manual.connect_clicked(move |b| {
+                parent(b).close();
+                app.route(
+                    vec![target.clone()],
+                    packed.take().into_iter().collect(),
+                    super::updates::Mode::Manual,
+                );
+            });
+            foot.append(&manual);
+        }
         let cfg = self.lib.borrow().config.clone();
         let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
         body.append(&row);
@@ -977,9 +997,13 @@ impl Ui {
                 tools.append(&b)
             }
             let rm = btn("", "移出游戏库", "danger", 0);
-            rm.set_sensitive(!shared && !self.running.borrow().contains(&game.id));
-            if shared {
-                rm.set_tooltip_text(Some("先在文件共享中恢复原件"))
+            rm.set_sensitive(
+                !shared && !archived_shared && !self.running.borrow().contains(&game.id),
+            );
+            if shared || archived_shared {
+                rm.set_tooltip_text(Some(
+                    "当前或历史版本正在共享文件，请切换到相应版本并先恢复原件",
+                ))
             }
             let g = game.clone();
             let ui = self.clone();
@@ -1049,7 +1073,8 @@ impl Ui {
                 .borrow()
                 .games
                 .iter()
-                .any(|x| x.id != g.id && g.same(x))
+                .flat_map(|x| std::iter::once(x).chain(&x.previous))
+                .any(|x| x.id != g.id && (x.exe.parent() == g.exe.parent() || (new && g.same(x))))
             {
                 complain(
                     &error,
@@ -1081,6 +1106,7 @@ impl Ui {
                     if let Some(old) = db.games.iter_mut().find(|x| x.id == g.id) {
                         g.seconds = old.seconds;
                         g.last_play = old.last_play;
+                        g.sessions = old.sessions;
                         if old.exe == g.exe {
                             g.integration.detected = old.integration.detected.clone();
                             g.integration.scanned = old.integration.scanned;

@@ -6,9 +6,11 @@ mod import;
 mod launch;
 mod model;
 mod pe;
+mod runtimes;
 mod services;
 mod sharing;
 mod ui;
+mod upgrade;
 use gtk::{gio, glib, prelude::*};
 fn main() -> glib::ExitCode {
     let app = gtk::Application::builder()

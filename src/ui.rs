@@ -14,9 +14,12 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+mod activity;
 mod center;
 mod dialogs;
+mod runtime_ui;
 mod space;
+mod updates;
 const TABS: [(&str, &str); 6] = [
     ("all", "全部游戏"),
     ("heart", "我的收藏"),
@@ -239,7 +242,7 @@ fn art(g: Option<&Game>, height: i32, hero: bool) -> gtk::Overlay {
 }
 fn duration(n: u64) -> String {
     if n < 60 {
-        "不足 1 分钟".into()
+        format!("{n} 秒")
     } else if n < 3600 {
         format!("{} 分钟", n / 60)
     } else {
@@ -300,6 +303,11 @@ impl Ui {
         });
         let weak = Rc::downgrade(&ui);
         ui.win.connect_close_request(move |_| {
+            if let Some(ui) = weak.upgrade().filter(|ui| !ui.running.borrow().is_empty()) {
+                ui.notify("游戏运行中，已最小化启动器以继续计时。");
+                ui.win.minimize();
+                return glib::Propagation::Stop;
+            }
             if let Some(ui) = weak.upgrade().filter(|ui| ui.storing.get()) {
                 ui.notify("正在处理文件，完成后可关闭。");
                 return glib::Propagation::Stop;
@@ -345,7 +353,12 @@ impl Ui {
         self.win.set_titlebar(Some(&handle));
         let ov = gtk::Overlay::new();
         let main = h(0);
-        main.append(&self.side);
+        let side_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .width_request(204)
+            .child(&self.side)
+            .build();
+        main.append(&side_scroll);
         main.append(&self.sc);
         ov.set_child(Some(&main));
         ov.add_overlay(&self.toast);
@@ -515,6 +528,13 @@ impl Ui {
         let ui = self.clone();
         share.connect_clicked(move |_| ui.open_sharing());
         nav.append(&share);
+        let runtimes = btn("rocket", "运行环境", "nav", 0);
+        if let Some(child) = runtimes.child() {
+            child.set_halign(Align::Start)
+        }
+        let app = self.clone();
+        runtimes.connect_clicked(move |_| app.runtime_center());
+        nav.append(&runtimes);
         let bottom = v(10);
         bottom.set_valign(Align::End);
         bottom.set_vexpand(true);
@@ -525,7 +545,7 @@ impl Ui {
         row.append(&icon("settings", 19, 0));
         row.append(&txt("启动器设置", ""));
         row.append(&space());
-        row.append(&txt("v0.3.1", "small"));
+        row.append(&txt(concat!("v", env!("CARGO_PKG_VERSION")), "small"));
         settings.set_child(Some(&row));
         let ui = self.clone();
         settings.connect_clicked(move |_| ui.settings());
@@ -567,6 +587,8 @@ impl Ui {
             .collect();
         if self.tab.get() == 2 || db.order == 2 {
             games.sort_by_key(|g| std::cmp::Reverse(g.last_play))
+        } else if db.order == 3 {
+            games.sort_by_key(|g| std::cmp::Reverse(g.seconds))
         } else if db.order == 1 {
             games.sort_by_cached_key(|g| g.title.to_lowercase())
         }
@@ -592,8 +614,9 @@ impl Ui {
         head.append(&txt(&games.len().to_string(), "tag"));
         head.append(&space());
         if self.tab.get() != 2 {
-            let order = gtk::DropDown::from_strings(&["最近导入", "名称排序", "最近游玩"]);
-            order.set_selected(db.order.min(2));
+            let order =
+                gtk::DropDown::from_strings(&["最近导入", "名称排序", "最近游玩", "游玩时长"]);
+            order.set_selected(db.order.min(3));
             let ui = self.clone();
             order.connect_selected_notify(move |order| {
                 if ui.update(|db| db.order = order.selected()) {
@@ -757,9 +780,10 @@ impl Ui {
                 details.push(g.engine.clone())
             }
             if g.last_play > 0 && !playing {
-                details.push(duration(g.seconds))
+                details.push(duration(g.seconds));
+                details.push(format!("上次 {}", activity::last(g.last_play)))
             }
-            content.append(&txt(&details.join("    ·    "), "sub"));
+            content.append(&one(&details.join("    ·    "), "sub"));
             let start = btn(
                 "play",
                 if starting {
@@ -905,7 +929,21 @@ impl Ui {
         let details = v(4);
         details.set_valign(Align::Center);
         details.append(&one(&g.title, "h3"));
-        details.append(&one(&g.engine, "small"));
+        let detail = if g.last_play > 0 {
+            format!(
+                "{}   ·   {}   ·   上次 {}",
+                if g.engine.is_empty() {
+                    g.runner.name()
+                } else {
+                    &g.engine
+                },
+                duration(g.seconds),
+                activity::last(g.last_play)
+            )
+        } else {
+            g.engine.clone()
+        };
+        details.append(&one(&detail, "small"));
         box_.append(&details);
         let r = txt(g.runner.name(), "muted");
         r.add_css_class(g.runner.slug());
@@ -959,15 +997,29 @@ impl Ui {
         let then = Instant::now();
         self.update(|db| {
             if let Some(g) = db.games.iter_mut().find(|g| &g.id == id) {
-                g.last_play = now()
+                g.last_play = now();
+                g.sessions = g.sessions.saturating_add(1)
             }
         });
         self.render();
         let ui = self.clone();
+        let mut counted = 0;
         glib::timeout_add_local(Duration::from_millis(550), move || {
             let _keep = &lease;
             match child.try_wait() {
-                Ok(None) => return glib::ControlFlow::Continue,
+                Ok(None) => {
+                    let elapsed = then.elapsed().as_secs();
+                    if elapsed >= counted + 30
+                        && ui.update(|db| {
+                            if let Some(g) = db.games.iter_mut().find(|g| g.id == game.id) {
+                                g.seconds = g.seconds.saturating_add(elapsed - counted)
+                            }
+                        })
+                    {
+                        counted = elapsed;
+                    }
+                    return glib::ControlFlow::Continue;
+                }
                 Ok(Some(s)) if s.success() => {}
                 _ => ui.problem(
                     "游戏已异常退出",
@@ -980,7 +1032,7 @@ impl Ui {
             ui.running.borrow_mut().remove(&game.id);
             ui.update(|db| {
                 if let Some(g) = db.games.iter_mut().find(|g| g.id == game.id) {
-                    g.seconds += then.elapsed().as_secs()
+                    g.seconds = g.seconds.saturating_add(then.elapsed().as_secs() - counted)
                 }
             });
             ui.render();

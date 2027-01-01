@@ -689,3 +689,165 @@ fn standalone_and_batch_pack_have_same_title_and_choices() {
     let g = &single.groups[0];
     assert!(g.choices[0].exe.is_file() && g.choices[0].same(&g.choices[1]));
 }
+
+use crate::upgrade::{self, Choices, Identity, Migration};
+fn win_game(base: &Path, name: &str) -> Game {
+    let folder = base.join(name);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("Game.exe"), b"MZ").unwrap();
+    import::candidate(&folder.join("Game.exe"), false).unwrap()
+}
+#[test]
+fn identify_versions_without_matching_every_game_exe() {
+    let Temp(ref root) = Temp::make();
+    let a = win_game(root, "北风 0.9.3测试版");
+    let mut b = win_game(root, "北风 V1.0.0 正式版");
+    let c = win_game(root, "东风 V1.0.0");
+    let old = Identity::read(&a);
+    let new = Identity::read(&b);
+    assert_eq!(old.label(), "v0.9.3");
+    assert_eq!(new.label(), "v1.0.0");
+    assert!(new.matches(&old));
+    assert!(!Identity::read(&c).matches(&old));
+    assert!(old.warning(&new).contains("更早"));
+    for g in [&b, &c] {
+        let p = g.exe.parent().unwrap().join("www/data");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("System.json"), r#"{"gameTitle":"远航"}"#).unwrap()
+    }
+    assert!(Identity::read(&b).matches(&Identity::read(&c)));
+    b.origin = Some((root.join("北风 V2.5.0.zip"), "Game.exe".into()));
+    assert_eq!(Identity::read(&b).label(), "v2.5.0");
+    let p = b.exe.parent().unwrap();
+    assert!(!import::scan(p, root, &[], true).unwrap().batch);
+    assert!(import::scan(p, root, &[], false).is_err());
+    assert!(import::scan(p, root, &[(b.exe.clone(), None)], true).is_err());
+}
+#[test]
+fn upgrade_copies_only_chosen_files_and_always_keeps_stats() {
+    let Temp(ref root) = Temp::make();
+    let mut old = win_game(root, "Demo 0.9.3");
+    let new = win_game(root, "Demo 1.0.0");
+    old.seconds = 320;
+    old.last_play = 321;
+    old.sessions = 3;
+    old.favorite = true;
+    old.runner = Runner::Wine;
+    old.args = "--old".into();
+    old.display.mode = Mode::Fullscreen;
+    let d = old.exe.parent().unwrap();
+    let n = new.exe.parent().unwrap();
+    fs::create_dir_all(d.join("www/save")).unwrap();
+    for name in [
+        "www/save/file1.rpgsave",
+        "www/save/config.rpgsave",
+        "www/save/file2.rpgsave",
+        "Game.ini",
+        "lib.dll",
+        "Save01.rvdata2",
+    ] {
+        fs::write(d.join(name), b"old").unwrap()
+    }
+    let files = upgrade::files(&old, &new).unwrap();
+    assert_eq!(files.len(), 4);
+    assert_eq!(files.iter().filter(|f| f.config).count(), 1);
+    let mut m = Migration::default();
+    let choices = Choices {
+        launcher: true,
+        prefix: true,
+        local: files
+            .into_iter()
+            .filter(|f| f.path.ends_with("file1.rpgsave"))
+            .collect(),
+    };
+    m.copy(root, &old, &new, &choices.local).unwrap();
+    m.commit();
+    drop(m);
+    assert_eq!(fs::read(n.join("www/save/file1.rpgsave")).unwrap(), b"old");
+    assert!(
+        !n.join("www/save/config.rpgsave").exists() && !n.join("www/save/file2.rpgsave").exists()
+    );
+    let keep = upgrade::replace(root, old.clone(), new.clone(), &choices);
+    assert_eq!(keep.runner, Runner::Wine);
+    assert_eq!(keep.args, "--old");
+    assert_eq!(keep.display.mode, Mode::Fullscreen);
+    assert_eq!(launch::prefix(root, &keep), launch::prefix(root, &old));
+    let clean = upgrade::replace(root, old.clone(), new, &Choices::default());
+    assert_eq!(clean.runner, Runner::Proton);
+    assert!(clean.args.is_empty());
+    assert_eq!(clean.display.mode, Mode::Default);
+    assert!(
+        clean.favorite && clean.seconds == 320 && clean.last_play == 321 && clean.sessions == 3
+    );
+    assert_ne!(launch::prefix(root, &old), launch::prefix(root, &clean));
+}
+#[test]
+fn failed_or_uncommitted_update_reverts_and_skips_links() {
+    let Temp(ref root) = Temp::make();
+    let a = win_game(root, "a");
+    let b = win_game(root, "b");
+    let from = a.exe.parent().unwrap();
+    let to = b.exe.parent().unwrap();
+    fs::write(from.join("file.sav"), b"progress").unwrap();
+    fs::write(from.join("settings.ini"), b"original").unwrap();
+    fs::write(to.join("settings.ini"), b"new").unwrap();
+    let files = upgrade::files(&a, &b).unwrap();
+    assert!(files.iter().any(|f| f.conflict));
+    {
+        let mut m = Migration::default();
+        m.copy(root, &a, &b, &files).unwrap();
+        assert_eq!(fs::read(to.join("settings.ini")).unwrap(), b"original");
+        assert!(to.join("file.sav").is_file())
+    }
+    assert_eq!(fs::read(to.join("settings.ini")).unwrap(), b"new");
+    assert_eq!(
+        fs::read(root.join("migrations").join(&b.id).join("settings.ini")).unwrap(),
+        b"new"
+    );
+    assert!(!to.join("file.sav").exists());
+    fs::create_dir(from.join("save")).unwrap();
+    fs::write(from.join("save/game.sav"), b"test").unwrap();
+    std::os::unix::fs::symlink(root, to.join("save")).unwrap();
+    let list = upgrade::files(&a, &b).unwrap();
+    let mut m = Migration::default();
+    assert!(m.copy(root, &a, &b, &list).is_err());
+    drop(m);
+    assert!(!root.join("game.sav").exists());
+    assert!(!to.join("file.sav").exists());
+}
+#[test]
+fn update_shared_game_reload_switch_back_and_restore() {
+    let Temp(ref root) = Temp::make();
+    let old = mv(root, "beta", "1.5.1");
+    let new = mv(root, "release", "1.6.2");
+    let games = vec![old.clone()];
+    let plan = sharing::scan(root, &games).remove(0).plan.unwrap();
+    sharing::reclaim(root, &games, &old, &plan).unwrap();
+    let id = old.id.clone();
+    let current = upgrade::replace(root, old, new, &Choices::default());
+    assert!(!sharing::managed(root, &current) && sharing::managed(root, &current.previous[0]));
+    let db = Library {
+        version: 4,
+        games: vec![current],
+        ..Default::default()
+    };
+    db.save(root).unwrap();
+    let mut db = Library::load(root).unwrap();
+    db.enable_sharing(root).unwrap();
+    assert_eq!(db.version, 4);
+    let current = &mut db.games[0];
+    current.seconds = 789;
+    upgrade::switch(current, 0).unwrap();
+    assert_eq!(current.id, id);
+    assert_eq!(current.seconds, 789);
+    let vault = Vault(root.clone());
+    let (mut child, _) = launch::start(current, &Config::default(), root, &vault, &Local).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert!(fs::read_to_string(launch::log_path(root, current))
+        .unwrap()
+        .contains("1.5.1"));
+    sharing::restore(root, current).unwrap();
+    upgrade::switch(current, 0).unwrap();
+    assert_eq!(current.previous.len(), 1);
+    assert!(current.previous[0].previous.is_empty())
+}

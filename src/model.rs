@@ -71,6 +71,9 @@ pub struct Game {
     pub favorite: bool,
     pub last_play: u64,
     pub seconds: u64,
+    pub sessions: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<Game>,
     pub origin: Option<(PathBuf, PathBuf)>,
     pub integration: Integration,
     pub display: crate::display::Display,
@@ -139,10 +142,11 @@ impl Library {
             Err(e) => return Err(err(e)),
         };
         let mut ids = std::collections::HashSet::new();
-        if !matches!(lib.version, 1..=3)
+        if !matches!(lib.version, 1..=4)
             || lib
                 .games
                 .iter()
+                .flat_map(|g| std::iter::once(g).chain(&g.previous))
                 .any(|g| Uuid::parse_str(&g.id).is_err() || !ids.insert(&g.id))
         {
             return Err("游戏库版本不兼容或编号无效，原文件已保留。".into());
@@ -164,7 +168,7 @@ impl Library {
     // Older builds must not rescan or forget a managed game's placeholder files.
     // Only opt in when the user has explicitly confirmed a reclaim operation.
     pub fn enable_sharing(&mut self, root: &Path) -> Res<()> {
-        if self.version == 3 {
+        if self.version >= 3 {
             return Ok(());
         }
         let old = root.join("library.json");

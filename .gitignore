@@ -1,2 +1,16 @@
 /target/
 /starisle
+/library*.json
+/logs/
+/prefixes/
+/imports/
+/shares/
+/components/
+/icons/
+/sessions/
+/runners/
+/migrations/
+*.log
+*.bundle
+*.tar.gz
+.env

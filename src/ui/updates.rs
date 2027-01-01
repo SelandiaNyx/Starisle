@@ -1,0 +1,403 @@
+use super::*;
+use crate::{
+    archive::Staging,
+    upgrade::{self, Choices, Identity, LocalFile, Migration},
+};
+use dialogs::{buttons, complain, parent, window};
+
+#[derive(PartialEq)]
+pub(super) enum Mode {
+    Single,
+    Selected,
+    Manual,
+}
+struct Review {
+    index: usize,
+    target: gtk::DropDown,
+    options: Rc<RefCell<Options>>,
+}
+#[derive(Default)]
+struct Options {
+    launcher: gtk::CheckButton,
+    prefix: gtk::CheckButton,
+    files: Vec<(gtk::CheckButton, LocalFile)>,
+}
+impl Options {
+    fn read(&self) -> Choices {
+        Choices {
+            launcher: self.launcher.is_active(),
+            prefix: self.prefix.is_active(),
+            local: self
+                .files
+                .iter()
+                .filter(|(c, _)| c.is_active())
+                .map(|(_, f)| f.clone())
+                .collect(),
+        }
+    }
+}
+fn option_box(old: &Game, new: &Game, root: &Path, body: &Row) -> Options {
+    let old_id = Identity::read(old);
+    let new_id = Identity::read(new);
+    body.append(&wrapped(
+        &format!(
+            "{}    →    {}      {}",
+            old_id.label(),
+            new_id.label(),
+            new_id.warning(&old_id)
+        ),
+        "kicker",
+    ));
+    let path = wrapped(
+        &format!(
+            "旧版    {}\n新版    {}",
+            old.exe.display(),
+            new.exe.display()
+        ),
+        "small",
+    );
+    path.set_selectable(true);
+    body.append(&path);
+    let mode = gtk::DropDown::from_strings(&["全部保留", "选择性保留", "都不保留"]);
+    let line = h(12);
+    line.append(&txt("迁移到新版", "h3"));
+    line.append(&space());
+    line.append(&mode);
+    body.append(&line);
+    let mut opts = Options::default();
+    let controls = v(7);
+    let mut toggles = vec![];
+    opts.launcher
+        .set_label(Some("启动器设置 · 启动方式、参数、封面和显示"));
+    controls.append(&opts.launcher);
+    toggles.push(opts.launcher.clone());
+    if old.runner != Runner::Native && new.runner != Runner::Native {
+        opts.prefix
+            .set_label(Some("沿用原前缀及启动方式 · 两版共用其中的存档和注册表"));
+        opts.prefix
+            .set_tooltip_text(Some(&launch::prefix(root, old).display().to_string()));
+        controls.append(&opts.prefix);
+        toggles.push(opts.prefix.clone());
+    }
+    match upgrade::files(old, new) {
+        Ok(list) => {
+            for (kind, label) in [(false, "本地存档"), (true, "游戏配置")] {
+                let group = list.iter().filter(|f| f.config == kind).collect::<Vec<_>>();
+                if group.is_empty() {
+                    controls.append(&txt(&format!("{label}    未识别到文件"), "small"));
+                    continue;
+                }
+                let details =
+                    gtk::Expander::new(Some(&format!("{label}    {} 个文件", group.len())));
+                let files = v(5);
+                let bulk = gtk::CheckButton::with_label(&format!("选择本组全部{label}"));
+                files.append(&bulk);
+                let mut selections = vec![];
+                for f in group {
+                    let c = gtk::CheckButton::new();
+                    let t = one(
+                        &format!(
+                            "{}{}",
+                            f.path.display(),
+                            if f.conflict {
+                                "   ·   先备份新版同名文件再替换"
+                            } else {
+                                ""
+                            }
+                        ),
+                        if f.conflict { "status" } else { "muted" },
+                    );
+                    c.set_child(Some(&t));
+                    c.set_tooltip_text(Some(&f.path.display().to_string()));
+                    files.append(&c);
+                    toggles.push(c.clone());
+                    selections.push(c.clone());
+                    opts.files.push((c, f.clone()));
+                }
+                let lock = Rc::new(Cell::new(false));
+                let group_checks = Rc::new(selections);
+                let active = Rc::new(Cell::new(0usize));
+                let total = group_checks.len();
+                for c in group_checks.iter() {
+                    let parent = bulk.downgrade();
+                    let busy = lock.clone();
+                    let count = active.clone();
+                    c.connect_toggled(move |check| {
+                        let n = if check.is_active() {
+                            count.get() + 1
+                        } else {
+                            count.get().saturating_sub(1)
+                        };
+                        count.set(n);
+                        if busy.replace(true) {
+                            return;
+                        }
+                        if let Some(master) = parent.upgrade() {
+                            master.set_inconsistent(n != 0 && n != total);
+                            master.set_active(n == total);
+                        }
+                        busy.set(false);
+                    });
+                }
+                bulk.connect_toggled(move |b| {
+                    if lock.replace(true) {
+                        return;
+                    }
+                    b.set_inconsistent(false);
+                    for c in group_checks.iter() {
+                        c.set_active(b.is_active())
+                    }
+                    lock.set(false);
+                });
+                details.set_child(Some(&files));
+                controls.append(&details);
+            }
+            if list.iter().any(|f| f.conflict) {
+                controls.append(&wrapped(
+                    "同名文件默认不选。选中后会先备份新版原件到 migrations 文件夹，再用旧文件替换。",
+                    "status",
+                ));
+                mode.set_selected(1);
+            }
+        }
+        Err(e) => controls.append(&wrapped(
+            &format!("旧版存档读取不完整，无法自动迁移本地文件。{e}"),
+            "error",
+        )),
+    }
+    for c in &toggles {
+        c.set_active(true)
+    }
+    for (c, file) in &opts.files {
+        if file.conflict {
+            c.set_active(false)
+        }
+    }
+    controls.set_sensitive(mode.selected() == 1);
+    let pane = controls.clone();
+    mode.connect_selected_notify(move |d| {
+        pane.set_sensitive(d.selected() == 1);
+        if d.selected() != 1 {
+            for c in &toggles {
+                c.set_active(d.selected() == 0)
+            }
+        }
+    });
+    body.append(&controls);
+    opts
+}
+impl Ui {
+    pub(super) fn route(self: &App, items: Vec<Game>, mut stages: Vec<Staging>, mode: Mode) {
+        if items.is_empty() {
+            return;
+        }
+        let db = self.lib.borrow();
+        let identities = db.games.iter().map(Identity::read).collect::<Vec<_>>();
+        let mut review = vec![];
+        for (i, new) in items.iter().enumerate() {
+            let new_id = Identity::read(new);
+            let found = db
+                .games
+                .iter()
+                .enumerate()
+                .filter_map(|(j, g)| (new_id.matches(&identities[j]) || new.same(g)).then_some(j))
+                .collect::<Vec<_>>();
+            if mode == Mode::Manual || !found.is_empty() {
+                review.push((i, found))
+            }
+        }
+        if review.is_empty() {
+            drop(db);
+            if mode == Mode::Single {
+                self.edit(items.into_iter().next().unwrap(), true, stages.pop())
+            } else {
+                self.apply_import(items, stages, vec![])
+            }
+            return;
+        }
+        let (w, body, foot, error) = window(&self.win, "确认游戏更新", 646);
+        body.append(&wrapped(&format!("共 {} 款，{} 款需要核对。更新会替换库中条目，旧目录和共享清单保留，可在「记录与版本」切回。",items.len(),review.len()),"muted"));
+        let games = Rc::new(db.games.clone());
+        let mut reviews = vec![];
+        for (i, found) in review {
+            let g = items[i].clone();
+            body.append(&sep());
+            body.append(&one(&g.title, "h2"));
+            let mut labels = vec!["作为新游戏添加".to_string()];
+            for (j, old) in games.iter().enumerate() {
+                let short = old.title.chars().take(30).collect::<String>();
+                labels.push(format!(
+                    "{}    {}    ·    {}    #{}",
+                    if found.contains(&j) {
+                        "可能匹配"
+                    } else {
+                        "更新"
+                    },
+                    short,
+                    identities[j].label(),
+                    j + 1
+                ));
+            }
+            let target =
+                gtk::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+            target.set_enable_search(true);
+            if found.len() == 1 {
+                target.set_selected(found[0] as u32 + 1)
+            }
+            if found.len() > 1 {
+                body.append(&wrapped(
+                    "有多个可能的旧版，请指定要更新的条目。默认作为新游戏添加。",
+                    "status",
+                ))
+            }
+            body.append(&target);
+            let group = v(9);
+            body.append(&group);
+            let options = Rc::new(RefCell::new(Options::default()));
+            let root = self.root.clone();
+            let games = games.clone();
+            let state = options.clone();
+            let refresh = move |d: &gtk::DropDown| {
+                clear(&group);
+                if let Some(old) = d
+                    .selected()
+                    .checked_sub(1)
+                    .and_then(|n| games.get(n as usize))
+                {
+                    state.replace(option_box(old, &g, &root, &group));
+                }
+            };
+            refresh(&target);
+            target.connect_selected_notify(refresh);
+            reviews.push(Review {
+                index: i,
+                target,
+                options,
+            });
+        }
+        body.append(&wrapped("不保留会让新版从头开始，不会删除旧版数据。仅迁移识别到的文件。系统目录中的原生存档由游戏自行管理。","small"));
+        let ok = buttons(&foot, "确认导入");
+        let ui = self.clone();
+        let stages = RefCell::new(stages);
+        ok.connect_clicked(move |b| {
+            let mut updates = vec![];
+            let mut seen = HashSet::new();
+            for r in &reviews {
+                if let Some(j) = r.target.selected().checked_sub(1) {
+                    let Some(old) = games.get(j as usize) else {
+                        return;
+                    };
+                    if !seen.insert(old.id.clone()) {
+                        complain(&error, "同一款游戏只能更新一次，请检查所选旧版。");
+                        return;
+                    }
+                    if ui.running.borrow().contains(&old.id) {
+                        complain(&error, "请先关闭要更新的游戏。");
+                        return;
+                    }
+                    updates.push((r.index, old.id.clone(), r.options.borrow().read()));
+                }
+            }
+            parent(b).close();
+            ui.apply_import(items.clone(), stages.take(), updates);
+        });
+        w.present()
+    }
+    fn apply_import(
+        self: &App,
+        items: Vec<Game>,
+        mut stages: Vec<Staging>,
+        updates: Vec<(usize, String, Choices)>,
+    ) {
+        let db = self.lib.borrow();
+        let mut dirs = HashSet::new();
+        let mut packs = HashSet::new();
+        for g in &db.games {
+            for p in std::iter::once(g).chain(&g.previous) {
+                dirs.insert(p.exe.parent());
+            }
+            if !updates.iter().any(|(_, id, _)| id == &g.id) {
+                if let Some((p, _)) = &g.origin {
+                    packs.insert(p);
+                }
+            }
+        }
+        for g in &items {
+            if !g.exe.is_file()
+                || !dirs.insert(g.exe.parent())
+                || g.origin.as_ref().is_some_and(|(p, _)| !packs.insert(p))
+            {
+                self.problem("无法导入","启动文件不存在，或该游戏目录、压缩包已入库。请使用独立目录更新，历史版本可在游戏设置中切换。");
+                return;
+            }
+        }
+        let mut jobs = vec![];
+        for (i, id, choices) in &updates {
+            let Some(old) = db.games.iter().find(|g| g.id == *id) else {
+                self.notify("游戏库已变化，请重新扫描。");
+                return;
+            };
+            jobs.push((old.clone(), items[*i].clone(), choices.local.clone()));
+        }
+        drop(db);
+        if self.storing.replace(true) {
+            self.notify("请等待文件处理完成。");
+            return;
+        }
+        let id = items[0].id.clone();
+        let count = items.len();
+        let n = updates.len();
+        let ui = self.clone();
+        let root = self.root.clone();
+        let (w, body, foot, _) = window(&self.win, "正在保存游戏", 438);
+        foot.set_visible(false);
+        body.append(&txt("正在迁移所选文件并写入游戏库…", "muted"));
+        w.set_deletable(false);
+        w.connect_close_request(|_| glib::Propagation::Stop);
+        w.present();
+        glib::spawn_future_local(async move {
+            let r = gio::spawn_blocking(move || -> Res<Migration> {
+                let mut m = Migration::default();
+                for (old, new, files) in jobs {
+                    m.copy(&root, &old, &new, &files)?
+                }
+                Ok(m)
+            })
+            .await
+            .unwrap_or_else(|_| Err("文件迁移意外中止".into()));
+            w.destroy();
+            ui.storing.set(false);
+            let mut m = match r {
+                Ok(m) => m,
+                Err(e) => {
+                    ui.problem("迁移失败，旧版仍在库中", &e);
+                    return;
+                }
+            };
+            if !ui.update(|db| {
+                for (i, new) in items.into_iter().enumerate() {
+                    if let Some((_, old, choices)) = updates.iter().find(|(idx, _, _)| *idx == i) {
+                        let entry = db.games.iter_mut().find(|g| g.id == *old).unwrap();
+                        *entry = upgrade::replace(&ui.root, std::mem::take(entry), new, choices);
+                        db.version = 4;
+                    } else {
+                        db.games.push(new)
+                    }
+                }
+            }) {
+                return;
+            }
+            m.commit();
+            for stage in &mut stages {
+                stage.keep()
+            }
+            ui.active.replace(id);
+            ui.reports.take();
+            ui.tab.set(0);
+            ui.search.set_text("");
+            ui.reset();
+            ui.notify(&format!("新增 {} 款游戏，更新 {n} 款", count - n));
+            ui.extract_games(false)
+        });
+    }
+}
