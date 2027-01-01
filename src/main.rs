@@ -1,0 +1,77 @@
+mod archive;
+mod catalog;
+mod display;
+mod icons;
+mod import;
+mod launch;
+mod model;
+mod pe;
+mod services;
+mod sharing;
+mod ui;
+use gtk::{gio, glib, prelude::*};
+fn main() -> glib::ExitCode {
+    let app = gtk::Application::builder()
+        .application_id("io.starisle.Launcher")
+        .flags(gio::ApplicationFlags::HANDLES_OPEN)
+        .build();
+    let state = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let current = state.clone();
+    app.connect_activate(move |app| {
+        if let Some(w) = app.active_window() {
+            w.present();
+            return;
+        }
+        let display = gtk::gdk::Display::default().unwrap();
+        if let Some(s) = gtk::Settings::default() {
+            s.set_gtk_theme_name(Some("Adwaita:dark"));
+        }
+        let css = gtk::CssProvider::new();
+        css.load_from_string(include_str!("style.css"));
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &css,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        let root = model::data_root();
+        match model::Library::load(&root) {
+            Ok(db) => {
+                current.replace(Some(ui::Ui::new(app, root, db)));
+            }
+            Err(e) => {
+                let win = gtk::ApplicationWindow::builder()
+                    .application(app)
+                    .title("星屿 · 读取失败")
+                    .default_width(480)
+                    .build();
+                let label = gtk::Label::new(Some(&format!(
+                    "无法读取游戏库，已保留原文件。\n{}\n{e}",
+                    root.display()
+                )));
+                label.set_wrap(true);
+                label.set_margin_top(30);
+                label.set_margin_bottom(30);
+                win.set_child(Some(&label));
+                win.present()
+            }
+        }
+    });
+    app.connect_open(move |app, files, _| {
+        app.activate();
+        if let Some(ui) = state.borrow().as_ref() {
+            if files.len() == 1 {
+                if let Some(path) = files[0].path() {
+                    ui.inspect(path)
+                } else {
+                    ui.problem("无法打开", "请选择本地文件或目录。")
+                }
+            } else {
+                ui.problem("请逐项添加", "一次选择一个文件或一个游戏总目录。")
+            }
+        }
+    });
+    app.run()
+}
+
+#[cfg(test)]
+mod tests;

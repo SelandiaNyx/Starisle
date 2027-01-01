@@ -1,0 +1,84 @@
+window.star,window.panel{background:#0e131b;color:#edf3fb;font-family:"Inter","Noto Sans CJK SC",sans-serif;font-size:14px;}
+window.star .titlebar{min-height:0;padding:0;background:#131a24;border:none;border-radius:0;box-shadow:none;}
+.bar{background:#131a24;border-bottom:1px solid #25303f;}
+.logo{font-size:21px;font-weight:850;letter-spacing:2px;color:#f8fbff;}
+.wordmark{font-size:10px;letter-spacing:1.3px;color:#8e9fb4;font-weight:750;}
+.sidebar{background:#131a24;border-right:1px solid #25303f;}
+.sideheading{color:#8294ac;font-size:12px;font-weight:600;letter-spacing:1px;margin:10px 13px 7px;}
+button{font-weight:550;min-height:22px;padding:7px 13px;color:#dae3ef;border-radius:9px;border:1px solid #303c4d;background:#1b2431;box-shadow:none;text-shadow:none;}
+button:hover{background:#253344;border-color:#42566d;color:#fff;}
+button:active{background:#354258;}
+button:focus-visible,entry:focus,searchentry:focus-within{outline:2px solid #66d8bf;outline-offset:1px;}
+button.primary{background:#70e9cb;color:#0a2826;border:none;padding:9px 18px;font-weight:700;}
+button.primary:hover{background:#93f6da;}
+button.primary:active{background:#51b89f;}
+button:disabled{opacity:.55;}
+button.danger{background:#432331;color:#ff9bae;border-color:#613345;}
+button.danger:hover{background:#552638;}
+button.flat,button.nav{background:transparent;border-color:transparent;box-shadow:none;}
+button.flat{padding:6px;}
+button.flat:hover,button.nav:hover{background:#222c3b;}
+button.nav{padding:9px 12px;color:#bccada;font-size:14px;}
+button.nav.selected,button.chosen{color:#74efd1;background:#1c3639;border-color:#244543;}
+.count{font-size:12px;font-weight:600;color:#8092a8;}
+.selected .count{color:#6ae4c7;}
+windowcontrols button{padding:3px;margin:0 3px;border:none;background:transparent;}
+windowcontrols button:hover{background:#324051;}
+windowcontrols button.close:hover{background:#a0354b;}
+entry,searchentry{background:#111823;color:#f1f6ff;caret-color:#71eacd;min-height:23px;border:1px solid #2b394a;border-radius:9px;padding:7px 11px;box-shadow:none;}
+searchentry{background:#0d141f;padding:7px 13px;}
+placeholder,entry>placeholder,searchentry placeholder{color:#8798af;font-weight:400;}
+.hero{border-radius:18px;background:#182233;}
+.shade{background:linear-gradient(to right,rgba(10,19,33,.97),rgba(10,19,33,.68) 36%,rgba(10,19,33,.11) 82%);}
+.kicker{font-weight:700;color:#79efd5;font-size:13px;letter-spacing:.8px;}
+.display{font-weight:800;font-size:32px;color:#fff;letter-spacing:0;}
+.sub{color:#b8c8db;font-size:14px;}
+.muted{color:#93a5bd;font-size:13px;}
+.small{color:#90a0b7;font-size:12px;}
+.h1{font-weight:750;font-size:22px;}
+.h2{font-weight:650;font-size:16px;}
+.h3{font-weight:600;font-size:14px;}
+.tag{border-radius:7px;color:#a3b7ce;background:#202c3c;padding:3px 8px;font-size:12px;}
+.well{background:#151e2b;border:1px solid #273346;border-radius:14px;}
+button.action{background:#151e2b;border:1px solid #293647;border-radius:15px;padding:20px;}
+button.action:hover,button.cardbtn:hover{background:#1b2939;border-color:#53728a;}
+.tile{border-radius:12px;padding:11px;background:#193838;}
+.purple{background:#2c2744;}
+.blue{background:#1c3049;}
+.card{background:#18212d;border:1px solid #283647;border-radius:13px;}
+.card.on{border:1px solid #65d8be;}
+.card:hover{border-color:#59738c;}
+button.poster{border:none;border-radius:0;padding:0;background:#1b2941;min-height:0;}
+button.poster:hover{opacity:.9;}
+button.shot{background:rgba(13,21,36,.77);border:none;padding:5px;border-radius:16px;}
+button.shot:hover{background:#172938;}
+button.cardbtn{border-radius:0;border:none;background:transparent;padding:0;}
+flowbox,flowboxchild{padding:0;margin:0;background:none;border:none;outline:none;}
+scrolledwindow{border:none;}
+scrollbar slider{background:#425166;min-width:6px;border-radius:5px;}
+separator{background:#2a3443;min-height:1px;min-width:1px;}
+.toast{background:#24364a;border-radius:12px;border:1px solid #44607a;padding:10px 18px;color:#f4f7ff;box-shadow:0 6px 16px rgba(0,0,0,.28);}
+.status{font-weight:550;color:#6de7c7;font-size:13px;}
+.error{color:#ff9aa9;font-size:13px;}
+.linux{color:#71e6cb;}
+.wine{color:#bbadff;}
+.proton{color:#92c5ff;}
+.panel{background:#141c27;}
+.panel .toolbar{background:none;}
+.paneltitle{font-weight:750;font-size:20px;}
+.panelrow{background:#1b2634;border-radius:11px;padding:12px;}
+dropdown>button{font-weight:500;font-size:13px;}
+checkbutton check:checked{background:#5dd4b7;color:#0b2523;}
+popover contents{background:#1b2634;color:#eff4ff;}
+popover contents row:hover{background:#2b394c;}
+image.exeart {-gtk-icon-shadow:0 4px 12px rgba(3,8,18,.6);}
+stackswitcher button{border-radius:8px;padding:9px 19px;border-color:transparent;background:#1a2433;color:#b6c7db;}
+stackswitcher button:checked {background:#1c393c;color:#76f0d1;border-color:#27524f;}
+stackswitcher button:hover{background:#2c3b4d;}
+expander title{padding:6px 0;color:#abc0d6;}
+expander title:hover{color:#73e7ca;}
+spinbutton{color:#eff4ff;background:#101823;border:1px solid #344454;border-radius:9px;}
+dropdown popover listview{background:#182330;color:#e6eefb;}
+dropdown popover listview row{padding:7px 8px;border-radius:6px;}
+dropdown popover listview row:hover{background:#24384a;color:white;}
+dropdown popover listview row:selected{background:#1d4142;color:#76f0d1;}

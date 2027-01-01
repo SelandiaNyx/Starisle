@@ -1,0 +1,1216 @@
+use super::*;
+use crate::archive;
+use std::sync::mpsc;
+type Packed = Option<archive::Staging>;
+pub(super) fn parent(b: &Button) -> gtk::Window {
+    b.root().unwrap().downcast::<gtk::Window>().unwrap()
+}
+pub(super) fn window(
+    parent: &impl IsA<gtk::Window>,
+    title: &str,
+    width: i32,
+) -> (gtk::Window, Row, Row, Label) {
+    let w = gtk::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .title(title)
+        .default_width(width)
+        .build();
+    w.add_css_class("panel");
+    let head = h(6);
+    margins(&head, 21, 11);
+    head.append(&txt(title, "paneltitle"));
+    head.append(&space());
+    let x = Button::from_icon_name("window-close-symbolic");
+    x.add_css_class("flat");
+    x.connect_clicked(|b| self::parent(b).close());
+    head.append(&x);
+    let handle = gtk::WindowHandle::new();
+    handle.set_child(Some(&head));
+    w.set_titlebar(Some(&handle));
+    let host = v(0);
+    let base = v(13);
+    margins(&base, 24, 15);
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(454)
+        .vexpand(true)
+        .child(&base)
+        .build();
+    host.append(&scroll);
+    let error = wrapped("", "error");
+    margins(&error, 24, 5);
+    error.set_visible(false);
+    host.append(&error);
+    let foot = h(10);
+    margins(&foot, 24, 15);
+    host.append(&foot);
+    w.set_child(Some(&host));
+    let key = gtk::EventControllerKey::new();
+    let weak = w.downgrade();
+    key.connect_key_pressed(move |_, k, _, _| {
+        if k == gdk::Key::Escape {
+            if let Some(w) = weak.upgrade() {
+                w.close()
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    w.add_controller(key);
+    (w, base, foot, error)
+}
+fn complain(label: &Label, msg: &str) {
+    label.set_text(msg);
+    label.set_visible(true)
+}
+pub(super) fn buttons(foot: &Row, ok: &str) -> Button {
+    foot.append(&space());
+    let cancel = btn("", "取消", "", 0);
+    cancel.connect_clicked(|b| parent(b).close());
+    foot.append(&cancel);
+    let b = btn("", ok, "primary", 2);
+    foot.append(&b);
+    b
+}
+fn input(title: &str, value: &str, hint: &str, picker: Option<bool>) -> (Row, gtk::Entry) {
+    let f = v(6);
+    let entry = gtk::Entry::new();
+    entry.set_text(value);
+    entry.set_hexpand(true);
+    entry.set_placeholder_text(Some(hint));
+    entry.set_tooltip_text(Some(hint));
+    let l = txt(title, "h3");
+    l.set_mnemonic_widget(Some(&entry));
+    f.append(&l);
+    let r = h(8);
+    r.append(&entry);
+    if let Some(folder) = picker {
+        let b = tool("folder", "浏览", 0);
+        let target = entry.clone();
+        let title = title.to_owned();
+        b.connect_clicked(move |b| {
+            let target = target.clone();
+            let dialog = gtk::FileDialog::builder().title(&title).build();
+            let p = PathBuf::from(target.text().as_str());
+            if p.is_dir() {
+                dialog.set_initial_folder(Some(&gio::File::for_path(&p)))
+            } else if p.is_file() {
+                dialog.set_initial_file(Some(&gio::File::for_path(&p)))
+            }
+            let done = move |response: Result<gio::File, glib::Error>| {
+                if let Some(path) = response.ok().and_then(|f| f.path()) {
+                    target.set_text(&path.to_string_lossy())
+                }
+            };
+            if folder {
+                dialog.select_folder(Some(&parent(b)), gio::Cancellable::NONE, done)
+            } else {
+                dialog.open(Some(&parent(b)), gio::Cancellable::NONE, done)
+            }
+        });
+        r.append(&b)
+    }
+    f.append(&r);
+    (f, entry)
+}
+fn val(e: &gtk::Entry) -> String {
+    e.text().trim().to_string()
+}
+fn version_picker(parent: &Row, entry: &gtk::Entry) {
+    let versions = launch::installed_proton();
+    if versions.is_empty() {
+        return;
+    }
+    let labels: Vec<_> = std::iter::once("选择已安装的 Proton 版本".to_string())
+        .chain(versions.iter().map(|v| {
+            v.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        }))
+        .collect();
+    let dd = gtk::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
+    let target = entry.clone();
+    dd.connect_selected_notify(move |dd| {
+        let index = dd.selected();
+        if index > 0 {
+            if let Some(p) = versions.get(index as usize - 1) {
+                target.set_text(&p.to_string_lossy());
+                dd.set_selected(0)
+            }
+        }
+    });
+    parent.append(&dd);
+}
+fn status(bin: &str, name: &str) -> Label {
+    let path = launch::find(if bin.trim().is_empty() {
+        name
+    } else {
+        bin.trim()
+    });
+    let m = match path {
+        Some(p) => format!("已找到 {}", p.display()),
+        None => format!("未检测到 {name}，可在下方手动指定。"),
+    };
+    wrapped(
+        &m,
+        if m.starts_with("已") {
+            "status"
+        } else {
+            "muted"
+        },
+    )
+}
+pub(super) fn reveal(path: &Path) -> Res<()> {
+    let uri = gio::File::for_path(path).uri();
+    gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>).map_err(err)
+}
+
+impl Ui {
+    pub(crate) fn problem(self: &App, title: &str, msg: &str) {
+        let (w, body, foot, _) = window(&self.win, title, 475);
+        let l = wrapped(msg, "sub");
+        l.set_selectable(true);
+        body.append(&l);
+        foot.append(&space());
+        let ok = btn("", "知道了", "primary", 2);
+        ok.connect_clicked(|b| parent(b).close());
+        foot.append(&ok);
+        w.present();
+    }
+    pub(super) fn import_menu(self: &App) {
+        if self.busy.get() {
+            self.notify("正在扫描，请稍候。");
+            return;
+        }
+        let (w, body, foot, _) = window(&self.win, "导入游戏", 494);
+        foot.set_visible(false);
+        for (i, (ic, title, info, col)) in [
+            (
+                "folder",
+                "批量导入目录",
+                "只看下一级游戏目录和压缩包，每项导入一款游戏",
+                1,
+            ),
+            (
+                "file",
+                "选择启动文件",
+                "直接添加 Windows 或 Linux 主程序",
+                4,
+            ),
+            (
+                "archive",
+                "从压缩包导入",
+                "支持 ZIP、7z 和 RAR，保留原压缩包",
+                3,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let b = Button::new();
+            let r = h(15);
+            margins(&r, 5, 8);
+            r.append(&icon(ic, 25, *col));
+            let desc = v(5);
+            desc.append(&txt(title, "h2"));
+            desc.append(&wrapped(info, "muted"));
+            r.append(&desc);
+            r.append(&space());
+            r.append(&icon("arrow", 17, 0));
+            b.set_child(Some(&r));
+            let ui = self.clone();
+            b.connect_clicked(move |b| {
+                parent(b).close();
+                ui.pick_source(i)
+            });
+            body.append(&b)
+        }
+        let p = self.lib.borrow().config.archives(&self.root);
+        body.append(&wrapped(
+            &format!("默认解压位置    {}", p.display()),
+            "small",
+        ));
+        w.present();
+    }
+    pub(super) fn pick_source(self: &App, i: usize) {
+        if self.busy.get() {
+            self.notify("已有导入任务正在进行。");
+            return;
+        }
+        let d = gtk::FileDialog::builder()
+            .title(["选择存放游戏的上级目录", "选择启动文件", "选择游戏压缩包"][i])
+            .accept_label("选择")
+            .build();
+        if i == 2 {
+            let f = gtk::FileFilter::new();
+            f.set_name(Some("ZIP、7z 或 RAR 压缩包"));
+            f.add_suffix("zip");
+            f.add_suffix("7z");
+            f.add_suffix("rar");
+            let filters = gio::ListStore::new::<gtk::FileFilter>();
+            filters.append(&f);
+            d.set_filters(Some(&filters));
+            d.set_default_filter(Some(&f))
+        }
+        let ui = self.clone();
+        let cb = move |choice: Result<gio::File, glib::Error>| match choice {
+            Ok(f) => {
+                if let Some(p) = f.path() {
+                    ui.inspect(p)
+                } else {
+                    ui.notify("请选择本地硬盘上的文件。")
+                }
+            }
+            Err(e)
+                if e.matches(gtk::DialogError::Dismissed)
+                    || e.matches(gtk::DialogError::Cancelled) => {}
+            Err(e) => ui.problem("选择失败", &e.to_string()),
+        };
+        if i == 0 {
+            d.select_folder(Some(&self.win), gio::Cancellable::NONE, cb)
+        } else {
+            d.open(Some(&self.win), gio::Cancellable::NONE, cb)
+        }
+    }
+    pub(crate) fn inspect(self: &App, p: PathBuf) {
+        if self.storing.get() || self.busy.replace(true) {
+            self.notify("已有导入任务正在进行。");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let existing = self
+            .lib
+            .borrow()
+            .games
+            .iter()
+            .map(|g| (g.exe.clone(), g.origin.clone()))
+            .collect::<Vec<_>>();
+        let base = self.lib.borrow().config.archives(&self.root);
+        let (progress, body, foot, _) = window(&self.win, "正在导入", 480);
+        foot.set_visible(false);
+        let spinner = gtk::Spinner::new();
+        spinner.start();
+        spinner.set_size_request(30, 30);
+        body.append(&spinner);
+        let l = wrapped(
+            &format!(
+                "正在读取 {}\n关闭此窗口将放弃本次结果。",
+                p.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            "muted",
+        );
+        l.set_halign(Align::Center);
+        body.append(&l);
+        progress.present();
+        let hold = self.win.application().unwrap().hold();
+        std::thread::spawn(move || {
+            let _ = tx.send(import::inspect(&p, &base, &existing));
+        });
+        let ui = self.clone();
+        glib::timeout_add_local(Duration::from_millis(85), move || {
+            let _hold = &hold;
+            let res = match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(_) => Err("扫描任务已中止。".into()),
+            };
+            ui.busy.set(false);
+            if !progress.is_visible() {
+                return glib::ControlFlow::Break;
+            }
+            progress.close();
+            match res {
+                Ok(mut pending) => {
+                    if ui.lib.borrow().config.prefer_wine {
+                        for g in pending
+                            .groups
+                            .iter_mut()
+                            .flat_map(|group| &mut group.choices)
+                        {
+                            if g.runner == Runner::Proton {
+                                g.runner = Runner::Wine
+                            }
+                        }
+                    }
+                    if !pending.batch && !pending.groups[0].multiple() {
+                        ui.edit(
+                            pending.groups[0].choices.pop().unwrap(),
+                            true,
+                            pending.stage,
+                        )
+                    } else {
+                        ui.confirm(pending)
+                    }
+                }
+                Err(msg) => ui.problem("导入提示", &msg),
+            }
+            glib::ControlFlow::Break
+        });
+    }
+    fn finish_import(self: &App, items: Vec<Game>, stage: &RefCell<Packed>) -> bool {
+        self.save_import(items, stage.borrow_mut().as_mut_slice())
+    }
+    fn save_import(self: &App, items: Vec<Game>, stages: &mut [archive::Staging]) -> bool {
+        let count = items.len();
+        if count == 0 {
+            return false;
+        }
+        let id = items[0].id.clone();
+        let mut seen = HashSet::new();
+        let mut packs = HashSet::new();
+        let existing = self.lib.borrow();
+        for g in existing.games.iter() {
+            seen.insert(g.exe.parent());
+            if let Some((src, _)) = &g.origin {
+                packs.insert(src);
+            }
+        }
+        for g in &items {
+            if !seen.insert(g.exe.parent())
+                || g.origin.as_ref().is_some_and(|(src, _)| !packs.insert(src))
+            {
+                self.notify("游戏目录或压缩包已存在，请重新扫描。");
+                return false;
+            }
+        }
+        drop(existing);
+        if !self.update(|db| db.games.extend(items)) {
+            return false;
+        }
+        for s in stages {
+            s.keep()
+        }
+        self.active.replace(id);
+        self.tab.set(0);
+        self.search.set_text("");
+        self.reset();
+        self.notify(&format!("已添加 {count} 款游戏"));
+        self.extract_games(false);
+        true
+    }
+    fn confirm(self: &App, pending: import::Pending) {
+        let (w, body, foot, error) = window(
+            &self.win,
+            if pending.batch {
+                "批量导入游戏"
+            } else {
+                "选择启动文件"
+            },
+            792,
+        );
+        let groups = Rc::new(pending.groups);
+        let count = groups.len();
+        let multiple = groups.iter().filter(|g| g.multiple()).count();
+        let packs = groups.iter().filter(|g| g.packed()).count();
+        let stage = RefCell::new(pending.stage);
+        let line = h(10);
+        line.append(&txt(&format!("{count} 款游戏"), "h2"));
+        line.append(&txt(
+            &format!(
+                "{} 个目录   ·   {packs} 个压缩包   ·   跳过 {} 项",
+                count - packs,
+                pending.skipped
+            ),
+            "muted",
+        ));
+        body.append(&line);
+        if !pending.errors.is_empty() {
+            let fold = gtk::Expander::new(Some(&format!(
+                "查看 {} 个无法读取的项目",
+                pending.errors.len()
+            )));
+            fold.set_child(Some(&wrapped(&pending.errors.join("\n"), "error")));
+            body.append(&fold);
+        }
+        let tools = h(8);
+        let all = btn("", "全选", "", 0);
+        let singles = btn("", "仅选单启动项", "", 0);
+        let none = btn("", "清空选择", "", 0);
+        let proton = btn("", "Windows 统一用 Proton", "", 0);
+        if pending.batch {
+            tools.append(&all);
+            if multiple > 0 && multiple < count {
+                tools.append(&singles)
+            }
+            tools.append(&none);
+            tools.append(&space());
+            tools.append(&proton);
+            body.append(&tools)
+        }
+        let status = txt("", "muted");
+        foot.append(&status);
+        let save = buttons(&foot, "导入所选");
+        let force_proton = Rc::new(Cell::new(false));
+        let mut rows = vec![];
+        for (index, group) in groups.iter().enumerate() {
+            if index == 0 && multiple > 0 {
+                body.append(&txt(
+                    &format!("请选择启动文件   ·   {multiple} 款"),
+                    "status",
+                ))
+            } else if index == multiple && pending.batch {
+                body.append(&txt(
+                    &format!("已识别单个启动文件   ·   {} 款", count - multiple),
+                    "muted",
+                ))
+            }
+            let panel = area(H, 12, "panelrow");
+            let check = gtk::CheckButton::new();
+            check.set_active(true);
+            if pending.batch {
+                panel.append(&check)
+            }
+            let col = v(7);
+            col.set_hexpand(true);
+            let name_row = h(9);
+            let title = gtk::Entry::new();
+            title.set_text(group.title());
+            title.set_hexpand(true);
+            title.set_tooltip_text(Some(&group.source.to_string_lossy()));
+            name_row.append(&title);
+            let kind = txt(
+                if group.packed() {
+                    "压缩包"
+                } else {
+                    "目录"
+                },
+                "tag",
+            );
+            kind.set_valign(Align::Center);
+            name_row.append(&kind);
+            col.append(&name_row);
+            let runner = gtk::DropDown::from_strings(&["Linux 原生", "Wine", "Proton"]);
+            runner.set_valign(Align::Center);
+            let engine = txt("", "small");
+            engine.set_valign(Align::Center);
+            engine.set_width_chars(13);
+            let multi = group.multiple();
+            let default = &group.choices[0];
+            let mut selector = None;
+            if multi {
+                let mut names = vec![format!("请选择启动文件（{} 个）", group.choices.len())];
+                names.extend(group.choices.iter().map(|g| group.label(g)));
+                let choice = gtk::DropDown::from_strings(
+                    &names.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
+                let factory = gtk::SignalListItemFactory::new();
+                factory.connect_setup(|_, item| {
+                    let label = one("", "");
+                    label.set_max_width_chars(38);
+                    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    item.downcast_ref::<gtk::ListItem>()
+                        .unwrap()
+                        .set_child(Some(&label));
+                });
+                factory.connect_bind(|_, item| {
+                    let row = item.downcast_ref::<gtk::ListItem>().unwrap();
+                    let value = row.item().and_downcast::<gtk::StringObject>().unwrap();
+                    let label = row.child().and_downcast::<Label>().unwrap();
+                    label.set_text(&value.string());
+                    label.set_tooltip_text(Some(&value.string()));
+                });
+                choice.set_factory(Some(&factory));
+                choice.set_list_factory(Some(&factory));
+                choice.set_hexpand(true);
+                choice.set_selected(0);
+                let rs = runner.clone();
+                let hint = engine.clone();
+                let groups = groups.clone();
+                let force = force_proton.clone();
+                let sync = move |dd: &gtk::DropDown| {
+                    let preferred = |r| {
+                        if force.get() && r != Runner::Native {
+                            Runner::Proton
+                        } else {
+                            r
+                        }
+                    };
+                    if let Some(g) = dd
+                        .selected()
+                        .checked_sub(1)
+                        .and_then(|i| groups[index].choices.get(i as usize))
+                    {
+                        hint.set_text(&g.engine);
+                        hint.remove_css_class("status");
+                        rs.set_selected(preferred(g.runner) as u32);
+                        rs.set_opacity(1.0);
+                        rs.set_sensitive(true);
+                        dd.set_tooltip_text(Some(&groups[index].label(g)));
+                    } else {
+                        hint.set_text("待选择");
+                        hint.add_css_class("status");
+                        let first = groups[index].choices[0].runner;
+                        let same = groups[index].choices.iter().all(|g| g.runner == first);
+                        rs.set_selected(preferred(first) as u32);
+                        rs.set_opacity(if same { 1.0 } else { 0.0 });
+                        rs.set_sensitive(false);
+                        dd.set_tooltip_text(None)
+                    }
+                };
+                sync(&choice);
+                choice.connect_selected_notify(sync);
+                col.append(&choice);
+                selector = Some(choice);
+            } else {
+                let filename = group.label(default);
+                let path = one(&filename, "small");
+                path.set_tooltip_text(Some(&default.exe.to_string_lossy()));
+                col.append(&path);
+                engine.set_text(&default.engine);
+                runner.set_selected(default.runner as u32);
+            }
+            panel.append(&col);
+            panel.append(&engine);
+            panel.append(&runner);
+            body.append(&panel);
+            rows.push((check, title, selector, runner));
+        }
+        let rows = Rc::new(rows);
+        let refresh = {
+            let rows = Rc::downgrade(&rows);
+            let save = save.downgrade();
+            let status = status.clone();
+            Rc::new(move || {
+                let (Some(rows), Some(save)) = (rows.upgrade(), save.upgrade()) else {
+                    return;
+                };
+                let mut n = 0;
+                let mut missing = 0;
+                for (c, _, dropdown, _) in rows.iter() {
+                    if c.is_active() {
+                        n += 1;
+                        if dropdown.as_ref().is_some_and(|dd| dd.selected() == 0) {
+                            missing += 1
+                        }
+                    }
+                }
+                if missing == 0 {
+                    status.set_text(&format!("已选 {n} 款"))
+                } else {
+                    status.set_text(&format!("已选 {n} 款   ·   还需选择 {missing} 个启动文件"))
+                }
+                save.set_sensitive(n > 0 && missing == 0);
+            })
+        };
+        refresh();
+        let changing = Rc::new(Cell::new(false));
+        for (c, _, dropdown, _) in rows.iter() {
+            let f = refresh.clone();
+            let flag = changing.clone();
+            c.connect_toggled(move |_| {
+                if !flag.get() {
+                    f()
+                }
+            });
+            if let Some(dd) = dropdown {
+                let f = refresh.clone();
+                dd.connect_selected_notify(move |_| f());
+            }
+        }
+        for (button, which) in [(all, 0), (none, 1), (singles, 2)] {
+            let rows = rows.clone();
+            let refresh = refresh.clone();
+            let changing = changing.clone();
+            button.connect_clicked(move |_| {
+                changing.set(true);
+                for (c, _, dd, _) in rows.iter() {
+                    c.set_active(which == 0 || which == 2 && dd.is_none())
+                }
+                changing.set(false);
+                refresh()
+            });
+        }
+        {
+            let groups = groups.clone();
+            let rows = rows.clone();
+            proton.connect_clicked(move |_| {
+                force_proton.set(true);
+                for (group, (_, _, dd, runner)) in groups.iter().zip(rows.iter()) {
+                    let idx = dd
+                        .as_ref()
+                        .and_then(|d| d.selected().checked_sub(1))
+                        .map(|i| i as usize);
+                    if group.choices.iter().all(|g| g.runner != Runner::Native)
+                        || group.choose(idx).is_ok_and(|g| g.runner != Runner::Native)
+                    {
+                        runner.set_selected(2)
+                    }
+                }
+            });
+        }
+        let ui = self.clone();
+        save.connect_clicked(move |b| {
+            let mut chosen = vec![];
+            for (group, (c, title, dd, runner)) in groups.iter().zip(rows.iter()) {
+                if !c.is_active() {
+                    continue;
+                }
+                let idx = dd
+                    .as_ref()
+                    .and_then(|d| d.selected().checked_sub(1))
+                    .map(|i| i as usize);
+                let mut game = match group.choose(idx) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        complain(&error, &e);
+                        return;
+                    }
+                };
+                game.title = val(title);
+                if game.title.is_empty() {
+                    complain(&error, "请填写所选游戏的名称。");
+                    return;
+                }
+                let Some(r) = [Runner::Native, Runner::Wine, Runner::Proton]
+                    .get(runner.selected() as usize)
+                    .copied()
+                else {
+                    complain(&error, "请选择启动方式。");
+                    return;
+                };
+                game.runner = r;
+                chosen.push(game)
+            }
+            if chosen.is_empty() {
+                complain(&error, "请至少选择一款游戏。");
+                return;
+            }
+            if pending.batch && chosen.iter().any(|g| g.origin.is_some()) {
+                if ui.busy.get() {
+                    complain(&error, "已有导入正在进行。");
+                    return;
+                }
+                parent(b).close();
+                ui.import_selected(chosen);
+                return;
+            }
+            if ui.finish_import(chosen, &stage) {
+                parent(b).close()
+            } else {
+                complain(&error, "无法保存游戏库。")
+            }
+        });
+        w.present();
+    }
+    fn import_selected(self: &App, chosen: Vec<Game>) {
+        self.busy.set(true);
+        let (w, body, foot, _) = window(&self.win, "正在批量导入", 480);
+        foot.set_visible(false);
+        let spinner = gtk::Spinner::new();
+        spinner.start();
+        body.append(&spinner);
+        body.append(&wrapped(
+            "正在解压所选压缩包。关闭窗口会放弃本次导入，后台任务结束后会清理临时文件。",
+            "muted",
+        ));
+        w.present();
+        let ui = self.clone();
+        let base = self.lib.borrow().config.archives(&self.root);
+        let hold = self.win.application().unwrap().hold();
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let res = gio::spawn_blocking(move || import::expand(chosen, &base)).await;
+            ui.busy.set(false);
+            if !w.is_visible() {
+                return;
+            }
+            w.close();
+            let Ok(mut out) = res else {
+                ui.problem("批量导入失败", "解压任务中止。");
+                return;
+            };
+            let added = out.games.len();
+            if added > 0 && !ui.save_import(out.games, &mut out.stages) {
+                ui.problem("导入失败", "游戏库写入失败，未保留临时解压文件。");
+                return;
+            }
+            if !out.errors.is_empty() {
+                ui.problem(
+                    &format!("已导入 {added} 款游戏，部分项目未导入"),
+                    &out.errors.join("\n"),
+                )
+            }
+        });
+    }
+    pub(super) fn settings(self: &App) {
+        let (w, body, foot, error) = window(&self.win, "启动器设置", 580);
+        let cfg = self.lib.borrow().config.clone();
+        body.append(&wrapped("这里设置默认值。单款游戏的设置优先。", "muted"));
+        let default_runner = gtk::DropDown::from_strings(&["Proton", "Wine"]);
+        default_runner.set_selected(cfg.prefer_wine as u32);
+        body.append(&txt("新导入 Windows 游戏的默认启动方式", "h3"));
+        body.append(&default_runner);
+        let (row, wine) = input("Wine 程序", &cfg.wine, "自动查找 wine", Some(false));
+        body.append(&row);
+        body.append(&status(&cfg.wine, "wine"));
+        let (row, umu) = input("Proton 启动工具", &cfg.umu, "自动查找 umu-run", Some(false));
+        body.append(&row);
+        body.append(&status(&cfg.umu, "umu-run"));
+        let (row, proton) = input(
+            "Proton 版本或目录",
+            &cfg.proton,
+            "自动选择本机版本，找不到时由 UMU 管理",
+            Some(true),
+        );
+        body.append(&row);
+        version_picker(&body, &proton);
+        body.append(&sep());
+        let (row, archives) = input(
+            "压缩包解压位置",
+            &cfg.archive_dir.to_string_lossy(),
+            &self.root.join("imports").to_string_lossy(),
+            Some(true),
+        );
+        body.append(&row);
+        let path = wrapped(
+            &format!("游戏库与日志保存在 {}", self.root.display()),
+            "small",
+        );
+        path.set_selectable(true);
+        body.append(&path);
+        let save = buttons(&foot, "保存设置");
+        let ui = self.clone();
+        save.connect_clicked(move |b| {
+            let archive_dir = PathBuf::from(val(&archives));
+            if !archive_dir.as_os_str().is_empty()
+                && (!archive_dir.is_absolute() || archive_dir.is_file())
+            {
+                complain(&error, "请选择有效的绝对目录。");
+                return;
+            }
+            let cfg = Config {
+                prefer_wine: default_runner.selected() == 1,
+                wine: val(&wine),
+                umu: val(&umu),
+                proton: val(&proton),
+                archive_dir,
+            };
+            if ui.update(|db| db.config = cfg) {
+                parent(b).close();
+                ui.notify("启动器设置已保存")
+            }
+        });
+        w.present();
+    }
+    pub(super) fn edit(self: &App, game: Game, new: bool, stage: Packed) {
+        self.edit_at(game, new, stage, "general")
+    }
+    pub(super) fn edit_at(self: &App, game: Game, new: bool, stage: Packed, tab: &str) {
+        let (w, body, foot, error) =
+            window(&self.win, if new { "添加游戏" } else { "游戏设置" }, 610);
+        let tabs = gtk::Stack::new();
+        tabs.set_vhomogeneous(false);
+        let base = v(10);
+        let launch_tab = v(12);
+        let screen = v(12);
+        let packs = v(12);
+        for (pane, key, heading) in [
+            (&base, "general", "基本信息"),
+            (&launch_tab, "runner", "运行参数"),
+            (&screen, "screen", "显示设置"),
+            (&packs, "components", "组件"),
+        ] {
+            pane.set_margin_top(6);
+            let pane_scroll = gtk::ScrolledWindow::builder()
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .child(pane)
+                .build();
+            pane.set_margin_end(8);
+            tabs.add_titled(&pane_scroll, Some(key), heading);
+        }
+        tabs.set_height_request(364);
+        tabs.set_visible_child_name(tab);
+        let switch = gtk::StackSwitcher::new();
+        switch.set_stack(Some(&tabs));
+        switch.set_hexpand(true);
+        body.append(&switch);
+        body.append(&tabs);
+        let (mode, preset, width, height) = display_controls(&game, &screen);
+        let shared = crate::sharing::managed(&self.root, &game);
+        if shared {
+            packs.append(&wrapped("这款游戏正在共享文件。原版组件从公共仓库读取。如需移动目录、更新游戏或移出游戏库，请先到「文件共享」恢复。","status"))
+        }
+        let component_choices = super::center::component_controls(&self.root, &game, &packs);
+        let body = base.clone();
+        let archive = RefCell::new(stage);
+        let cfg = self.lib.borrow().config.clone();
+        let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
+        body.append(&row);
+        let (row, exe) = input(
+            "启动文件",
+            &game.exe.to_string_lossy(),
+            "主程序的绝对路径",
+            Some(false),
+        );
+        row.set_sensitive(!shared);
+        body.append(&row);
+        if !game.engine.is_empty() {
+            body.append(&txt(&format!("识别到 {}", game.engine), "status"))
+        }
+        let picker = gtk::DropDown::from_strings(&["Linux 原生", "Wine", "Proton"]);
+        picker.set_selected(game.runner as u32);
+        let pick_row = h(14);
+        pick_row.append(&txt("启动方式", "h3"));
+        picker.set_hexpand(true);
+        pick_row.append(&picker);
+        body.append(&pick_row);
+        let body = launch_tab.clone();
+        let pick = Rc::new(Cell::new(game.runner));
+        let desc = wrapped("", "muted");
+        body.append(&desc);
+        let winebox = v(10);
+        let probox = v(10);
+        let (row, wine) = input(
+            "Wine 程序",
+            &game.wine,
+            if cfg.wine.is_empty() {
+                "使用默认 wine"
+            } else {
+                &cfg.wine
+            },
+            Some(false),
+        );
+        winebox.append(&row);
+        body.append(&winebox);
+        let (row, umu) = input(
+            "UMU 程序",
+            &game.umu,
+            if cfg.umu.is_empty() {
+                "使用默认 umu-run"
+            } else {
+                &cfg.umu
+            },
+            Some(false),
+        );
+        probox.append(&row);
+        let (row, proton) = input(
+            "Proton 版本或目录",
+            &game.proton,
+            if cfg.proton.is_empty() {
+                "优先使用本机已安装版本"
+            } else {
+                &cfg.proton
+            },
+            Some(true),
+        );
+        probox.append(&row);
+        version_picker(&probox, &proton);
+        body.append(&probox);
+        let (prefixbox, prefix) = input(
+            "Wine 前缀目录",
+            &game.prefix.to_string_lossy(),
+            "留空时由启动器为本游戏单独创建",
+            Some(true),
+        );
+        body.append(&prefixbox);
+        let refresh = Rc::new(move |r: Runner| {
+            desc.set_text(match r {
+                Runner::Native => "直接运行 Linux 程序或启动脚本。",
+                Runner::Wine => "通过 Wine 运行 Windows 游戏，默认使用独立前缀。",
+                Runner::Proton => {
+                    "通过 umu-run 启动。首次运行时 UMU 可能会下载 Proton 和运行环境。"
+                }
+            });
+            winebox.set_visible(r == Runner::Wine);
+            probox.set_visible(r == Runner::Proton);
+            prefixbox.set_visible(r != Runner::Native)
+        });
+        refresh(game.runner);
+        let selected = pick.clone();
+        let label = txt(game.runner.name(), "h2");
+        launch_tab.prepend(&label);
+        picker.connect_selected_notify(move |p| {
+            let r = [Runner::Native, Runner::Wine, Runner::Proton][p.selected() as usize];
+            selected.set(r);
+            label.set_text(r.name());
+            refresh(r);
+        });
+        let (row, args) = input(
+            "启动参数",
+            &game.args,
+            "可选，含空格的参数可用引号包裹",
+            None,
+        );
+        body.append(&row);
+        let (row, cwd) = input(
+            "工作目录",
+            &game.workdir.to_string_lossy(),
+            "默认为启动文件所在目录",
+            Some(true),
+        );
+        body.append(&row);
+        let body = base.clone();
+        let (row, cover) = input(
+            "游戏封面",
+            &game.cover.to_string_lossy(),
+            "留空自动使用启动程序图标",
+            Some(false),
+        );
+        body.append(&row);
+        let clear = btn("", "恢复自动封面", "", 0);
+        let target = cover.clone();
+        clear.connect_clicked(move |_| target.set_text(""));
+        clear.set_halign(Align::Start);
+        let tools = h(10);
+        tools.append(&clear);
+        body.append(&tools);
+        if !new {
+            for (title, p) in [
+                (
+                    "打开游戏目录",
+                    game.exe.parent().unwrap_or(Path::new("/")).to_path_buf(),
+                ),
+                ("查看启动日志", launch::log_path(&self.root, &game)),
+            ] {
+                let b = btn("", title, "", 0);
+                b.set_sensitive(p.exists());
+                let warning = error.clone();
+                b.connect_clicked(move |_| {
+                    if let Err(e) = reveal(&p) {
+                        complain(&warning, &e)
+                    }
+                });
+                tools.append(&b)
+            }
+            let rm = btn("", "移出游戏库", "danger", 0);
+            rm.set_sensitive(!shared && !self.running.borrow().contains(&game.id));
+            if shared {
+                rm.set_tooltip_text(Some("先在文件共享中恢复原件"))
+            }
+            let g = game.clone();
+            let ui = self.clone();
+            rm.connect_clicked(move |b| ui.remove(&parent(b), g.clone()));
+            foot.append(&rm);
+        }
+        let b = buttons(
+            &foot,
+            if new {
+                "添加到游戏库"
+            } else {
+                "保存更改"
+            },
+        );
+        let ui = self.clone();
+        b.connect_clicked(move |b| {
+            let mut g = game.clone();
+            g.title = val(&title);
+            g.exe = PathBuf::from(val(&exe));
+            g.runner = pick.get();
+            use crate::display::Mode;
+            g.display.mode = [
+                Mode::Default,
+                Mode::Windowed,
+                Mode::Fullscreen,
+                Mode::Borderless,
+            ][mode.selected() as usize];
+            width.update();
+            height.update();
+            g.display.resolution = match preset.selected() {
+                0 => None,
+                10 => Some([width.value_as_int() as u32, height.value_as_int() as u32]),
+                n => Some(SIZES[n as usize - 1]),
+            };
+            g.integration.components = component_choices
+                .iter()
+                .filter_map(|c| c.selected())
+                .collect();
+            g.args = val(&args);
+            g.cover = PathBuf::from(val(&cover));
+            g.workdir = PathBuf::from(val(&cwd));
+            g.prefix = PathBuf::from(val(&prefix));
+            g.wine = val(&wine);
+            g.umu = val(&umu);
+            g.proton = val(&proton);
+            if g.title.is_empty() {
+                complain(&error, "请输入游戏名称。");
+                return;
+            }
+            if !g.exe.is_absolute() || ((new || g.exe != game.exe) && !g.exe.is_file()) {
+                complain(&error, "请选择存在的启动文件。");
+                return;
+            }
+            if g.exe != game.exe && shared {
+                complain(&error, "请先恢复共享的文件。");
+                return;
+            }
+            if g.exe != game.exe {
+                if let Some(other) = import::candidate(&g.exe, true) {
+                    g.engine = other.engine
+                }
+                g.origin = None;
+                g.integration = Default::default();
+            }
+            if ui
+                .lib
+                .borrow()
+                .games
+                .iter()
+                .any(|x| x.id != g.id && g.same(x))
+            {
+                complain(
+                    &error,
+                    "该游戏目录或压缩包已入库，请在原游戏的设置里切换启动文件。",
+                );
+                return;
+            }
+            if shlex::split(&g.args).is_none() {
+                complain(&error, "启动参数的引号不匹配。");
+                return;
+            }
+            for p in [&g.workdir, &g.prefix, &g.cover] {
+                if !p.as_os_str().is_empty() && !p.is_absolute() {
+                    complain(&error, "目录和封面需要填写绝对路径。");
+                    return;
+                }
+            }
+            if !g.cover.as_os_str().is_empty()
+                && g.cover != game.cover
+                && Pixbuf::from_file_at_scale(&g.cover, 64, 64, true).is_err()
+            {
+                complain(&error, "无法读取这张封面，请更换图片。");
+                return;
+            }
+            let ok = if new {
+                ui.finish_import(vec![g], &archive)
+            } else {
+                let success = ui.update(|db| {
+                    if let Some(old) = db.games.iter_mut().find(|x| x.id == g.id) {
+                        g.seconds = old.seconds;
+                        g.last_play = old.last_play;
+                        if old.exe == g.exe {
+                            g.integration.detected = old.integration.detected.clone();
+                            g.integration.scanned = old.integration.scanned;
+                        }
+                        *old = g;
+                    }
+                });
+                if success {
+                    ui.render();
+                    ui.extract_games(false);
+                    ui.notify("游戏设置已保存")
+                }
+                success
+            };
+            if ok {
+                parent(b).close()
+            } else {
+                complain(&error, "保存失败，请检查数据目录。")
+            }
+        });
+        w.present();
+    }
+    fn remove(self: &App, dialog: &gtk::Window, game: Game) {
+        let (w, body, foot, _) = window(dialog, "移出游戏库", 454);
+        body.append(&wrapped(
+            &format!(
+                "要将「{}」从游戏库移出吗？游戏文件、存档和前缀目录都会保留。",
+                game.title
+            ),
+            "sub",
+        ));
+        let ok = buttons(&foot, "确认移出");
+        ok.remove_css_class("primary");
+        ok.add_css_class("danger");
+        let ui = self.clone();
+        let dialog = dialog.downgrade();
+        ok.connect_clicked(move |b| {
+            if ui.update(|lib| lib.games.retain(|g| g.id != game.id)) {
+                parent(b).close();
+                if let Some(d) = dialog.upgrade() {
+                    d.close()
+                }
+                ui.render();
+                ui.notify("已从游戏库移出")
+            }
+        });
+        w.present();
+    }
+}
+
+fn display_controls(
+    g: &Game,
+    body: &Row,
+) -> (
+    gtk::DropDown,
+    gtk::DropDown,
+    gtk::SpinButton,
+    gtk::SpinButton,
+) {
+    let mode = gtk::DropDown::from_strings(&["跟随游戏", "窗口化", "全屏", "无边框全屏"]);
+    mode.set_selected(g.display.mode as u32);
+    body.append(&txt("显示模式", "h3"));
+    body.append(&mode);
+    let preset = gtk::DropDown::from_strings(&[
+        "跟随游戏",
+        "1280 × 720",
+        "1280 × 800",
+        "1366 × 768",
+        "1600 × 900",
+        "1920 × 1080",
+        "1920 × 1200",
+        "2560 × 1440",
+        "3440 × 1440",
+        "3840 × 2160",
+        "自定义",
+    ]);
+    let dims = h(10);
+    let width = gtk::SpinButton::with_range(320., 16384., 1.);
+    let height = gtk::SpinButton::with_range(200., 16384., 1.);
+    for ctl in [&width, &height] {
+        ctl.set_hexpand(true);
+        ctl.set_numeric(true);
+    }
+    dims.append(&txt("宽度", "muted"));
+    dims.append(&width);
+    dims.append(&txt("×", "small"));
+    dims.append(&txt("高度", "muted"));
+    dims.append(&height);
+    let [w, h] = g.display.resolution.unwrap_or([1920, 1080]);
+    width.set_value(w.into());
+    height.set_value(h.into());
+    let index = match g.display.resolution {
+        None => 0,
+        Some(d) => SIZES
+            .iter()
+            .position(|i| *i == d)
+            .map(|i| 1 + i as u32)
+            .unwrap_or(10),
+    };
+    preset.set_selected(index);
+    body.append(&txt("分辨率", "h3"));
+    body.append(&preset);
+    body.append(&dims);
+    dims.set_visible(index == 10);
+    let x = width.clone();
+    let y = height.clone();
+    preset.connect_selected_notify(move |p| {
+        dims.set_visible(p.selected() == 10);
+        if (1..=9).contains(&p.selected()) {
+            let [w, h] = SIZES[p.selected() as usize - 1];
+            x.set_value(w.into());
+            y.set_value(h.into());
+        }
+    });
+    let info=match g.engine.as_str(){
+        "Unity"=>"使用 Unity 启动参数。部分游戏会自行覆盖窗口模式，独占全屏取决于运行环境。",
+        "RPG Maker MV"|"RPG Maker MZ"=>"通过临时 NW.js 配置更改窗口，不修改游戏原文件。自定义全屏分辨率需要 gamescope。游戏内部画面比例可能保持不变。",
+        _=>"自定义显示设置通过 gamescope 生效。游戏内部渲染分辨率由游戏决定。"
+    };
+    body.append(&wrapped(info, "muted"));
+    (mode, preset, width, height)
+}
+const SIZES: [[u32; 2]; 9] = [
+    [1280, 720],
+    [1280, 800],
+    [1366, 768],
+    [1600, 900],
+    [1920, 1080],
+    [1920, 1200],
+    [2560, 1440],
+    [3440, 1440],
+    [3840, 2160],
+];

@@ -1,0 +1,193 @@
+use crate::services::Integration;
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+use uuid::Uuid;
+pub type Res<T> = Result<T, String>;
+pub fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn data_root() -> PathBuf {
+    if let Some(dir) = env::var_os("STARISLE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return dir;
+    }
+    let base = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| gtk::glib::home_dir().join(".local/share"));
+    base.join("starisle")
+}
+#[derive(Default, Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Runner {
+    #[default]
+    Native,
+    Wine,
+    Proton,
+}
+impl Runner {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Native => "Linux 原生",
+            Self::Wine => "Wine",
+            Self::Proton => "Proton",
+        }
+    }
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Native => "linux",
+            Self::Wine => "wine",
+            Self::Proton => "proton",
+        }
+    }
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Game {
+    pub id: String,
+    pub title: String,
+    pub exe: PathBuf,
+    pub engine: String,
+    pub runner: Runner,
+    pub cover: PathBuf,
+    pub workdir: PathBuf,
+    pub args: String,
+    pub wine: String,
+    pub umu: String,
+    pub proton: String,
+    pub prefix: PathBuf,
+    pub favorite: bool,
+    pub last_play: u64,
+    pub seconds: u64,
+    pub origin: Option<(PathBuf, PathBuf)>,
+    pub integration: Integration,
+    pub display: crate::display::Display,
+}
+impl Game {
+    pub fn create(exe: PathBuf, title: String, engine: String, runner: Runner) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title,
+            exe,
+            engine,
+            runner,
+            ..Default::default()
+        }
+    }
+    pub fn same(&self, other: &Self) -> bool {
+        self.exe == other.exe
+            || self.exe.parent() == other.exe.parent()
+            || matches!((&self.origin,&other.origin),(Some((a,_)),Some((b,_))) if a==b)
+    }
+}
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub prefer_wine: bool,
+    pub wine: String,
+    pub umu: String,
+    pub proton: String,
+    pub archive_dir: PathBuf,
+}
+impl Config {
+    pub fn archives(&self, root: &Path) -> PathBuf {
+        if self.archive_dir.as_os_str().is_empty() {
+            root.join("imports")
+        } else {
+            self.archive_dir.clone()
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    pub version: u32,
+    pub games: Vec<Game>,
+    pub config: Config,
+    pub list: bool,
+    pub order: u32,
+}
+impl Default for Library {
+    fn default() -> Self {
+        Self {
+            version: 2,
+            games: vec![],
+            config: Config::default(),
+            list: false,
+            order: 0,
+        }
+    }
+}
+impl Library {
+    pub fn load(root: &Path) -> Res<Self> {
+        let path = root.join("library.json");
+        let mut lib: Library = match fs::read(&path) {
+            Ok(data) => serde_json::from_slice(&data).map_err(err)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(err(e)),
+        };
+        let mut ids = std::collections::HashSet::new();
+        if !matches!(lib.version, 1..=3)
+            || lib
+                .games
+                .iter()
+                .any(|g| Uuid::parse_str(&g.id).is_err() || !ids.insert(&g.id))
+        {
+            return Err("游戏库版本不兼容或编号无效，原文件已保留。".into());
+        }
+        if lib.version == 1 {
+            // Keep a byte-for-byte copy before saving any newly detected metadata.
+            let backup = root.join("library.v1.json");
+            if !backup.exists() {
+                let tmp = root.join(format!("{}.tmp", Uuid::new_v4()));
+                fs::copy(&path, &tmp)
+                    .and_then(|_| fs::File::open(&tmp)?.sync_all())
+                    .and_then(|_| fs::rename(tmp, backup))
+                    .map_err(err)?;
+            }
+            lib.version = 2;
+        }
+        Ok(lib)
+    }
+    // Older builds must not rescan or forget a managed game's placeholder files.
+    // Only opt in when the user has explicitly confirmed a reclaim operation.
+    pub fn enable_sharing(&mut self, root: &Path) -> Res<()> {
+        if self.version == 3 {
+            return Ok(());
+        }
+        let old = root.join("library.json");
+        let backup = root.join("library.before-sharing.json");
+        if !backup.try_exists().map_err(err)? {
+            let mut f = fs::File::create_new(&backup).map_err(err)?;
+            f.write_all(&fs::read(old).map_err(err)?)
+                .and_then(|_| f.sync_all())
+                .map_err(err)?;
+        }
+        let mut next = self.clone();
+        next.version = 3;
+        next.save(root)?;
+        *self = next;
+        fs::File::open(root).and_then(|f| f.sync_all()).map_err(err)
+    }
+    pub fn save(&self, root: &Path) -> Res<()> {
+        fs::create_dir_all(root).map_err(err)?;
+        let tmp = root.join(format!("{}.tmp", Uuid::new_v4()));
+        let mut f = fs::File::create_new(&tmp).map_err(err)?;
+        f.write_all(&serde_json::to_vec_pretty(self).map_err(err)?)
+            .and_then(|_| f.sync_all())
+            .and_then(|_| fs::rename(&tmp, root.join("library.json")))
+            .map_err(err)
+    }
+}

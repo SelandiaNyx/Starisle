@@ -1,0 +1,20 @@
+[package]
+name = "starisle"
+version = "0.3.1"
+edition = "2021"
+description = "星屿 · Linux 本地游戏启动器"
+
+[dependencies]
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shlex = "2"
+uuid = { version = "1", features = ["v4"] }
+libc = "0.2"
+blake2 = "0.10"
+
+[profile.dev]
+debug = 0
+[profile.release]
+strip = true
+opt-level = 2
