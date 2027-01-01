@@ -319,8 +319,8 @@ impl Ui {
                         complain(&error, "同一款游戏只能更新一次，请检查所选旧版。");
                         return;
                     }
-                    if ui.running.borrow().contains(&old.id) {
-                        complain(&error, "请先关闭要更新的游戏。");
+                    if ui.running.borrow().contains(&old.id) || ui.saves.locked(&old.id) {
+                        complain(&error, "请先关闭要更新的游戏并等待存档任务完成。");
                         return;
                     }
                     updates.push((r.index, old.id.clone(), r.options.borrow().read()));

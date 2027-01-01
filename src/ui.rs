@@ -18,6 +18,7 @@ mod activity;
 mod center;
 mod dialogs;
 mod runtime_ui;
+mod save_ui;
 mod space;
 mod updates;
 const TABS: [(&str, &str); 6] = [
@@ -48,6 +49,7 @@ pub struct Ui {
     busy: Cell<bool>,
     storing: Cell<bool>,
     runtimes: runtime_ui::Hub,
+    saves: save_ui::Hub,
     checking: Cell<bool>,
     reports: RefCell<Option<Vec<crate::sharing::Report>>>,
     indexing: Cell<bool>,
@@ -330,6 +332,7 @@ impl Ui {
             checking: Cell::new(false),
             storing: Cell::new(false),
             runtimes: runtime_ui::Hub::default(),
+            saves: Default::default(),
             reports: RefCell::new(None),
             indexing: Cell::new(false),
             refreshing_versions: Cell::new(false),
@@ -347,6 +350,11 @@ impl Ui {
                 ui.win.minimize();
                 return glib::Propagation::Stop;
             }
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.saves.busy()) {
+                ui.notify("正在处理存档，已最小化。请等待完成后再关闭。");
+                ui.win.minimize();
+                return glib::Propagation::Stop;
+            }
             if let Some(ui) = weak.upgrade().filter(|ui| ui.storing.get()) {
                 ui.notify("正在处理文件，完成后可关闭。");
                 return glib::Propagation::Stop;
@@ -361,6 +369,9 @@ impl Ui {
         }
         if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "runtimes") {
             ui.open_runtimes()
+        }
+        if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "saves") {
+            ui.open_saves()
         }
         ui
     }
@@ -524,13 +535,13 @@ impl Ui {
     fn sidebar(self: &App, db: &Library) {
         clear(&self.side);
         let nav = v(4);
-        margins(&nav, 14, 18);
+        margins(&nav, 14, 12);
         nav.set_vexpand(true);
         for (i, (ic, label)) in TABS.iter().enumerate() {
             if i == 0 || i == 3 {
                 let head = txt(if i == 0 { "游戏库" } else { "启动方式" }, "sideheading");
                 if i == 3 {
-                    head.set_margin_top(28)
+                    head.set_margin_top(16)
                 }
                 nav.append(&head)
             }
@@ -572,7 +583,7 @@ impl Ui {
             nav.append(&b)
         }
         let label = txt("工具", "sideheading");
-        label.set_margin_top(26);
+        label.set_margin_top(16);
         nav.append(&label);
         let center = Button::new();
         center.add_css_class("nav");
@@ -620,6 +631,7 @@ impl Ui {
         share.connect_clicked(move |_| ui.open_sharing());
         nav.append(&share);
         nav.append(&self.runtime_nav());
+        nav.append(&self.save_nav());
         let bottom = v(10);
         bottom.set_valign(Align::End);
         bottom.set_vexpand(true);
@@ -645,7 +657,9 @@ impl Ui {
         clear(&self.body);
         self.runtimes.detach();
         self.search
-            .set_placeholder_text(Some(if self.tab.get() == runtime_ui::PAGE {
+            .set_placeholder_text(Some(if self.tab.get() == save_ui::PAGE {
+                "搜索游戏、引擎或存档位置"
+            } else if self.tab.get() == runtime_ui::PAGE {
                 "搜索运行环境、版本或来源"
             } else if self.tab.get() == 7 {
                 "搜索游戏或引擎"
@@ -654,6 +668,10 @@ impl Ui {
             } else {
                 "搜索游戏或引擎"
             }));
+        if self.tab.get() == save_ui::PAGE {
+            self.save_page(&db, &query);
+            return;
+        }
         if self.tab.get() == runtime_ui::PAGE {
             self.runtime_page(&db, &query);
             return;
@@ -1046,6 +1064,10 @@ impl Ui {
         row
     }
     fn play(self: &App, id: &str) {
+        if self.saves.locked(id) {
+            self.notify("此游戏正在处理存档，请稍后启动。");
+            return;
+        }
         if self.storing.get() || self.running.borrow().contains(id) {
             return;
         }
@@ -1103,6 +1125,7 @@ impl Ui {
         self.render();
         let ui = self.clone();
         let mut counted = 0;
+        let mut next_save = 15 * 60;
         glib::timeout_add_local(Duration::from_millis(550), move || {
             let _keep = &lease;
             let status = child.try_wait();
@@ -1110,6 +1133,10 @@ impl Ui {
             match status {
                 Ok(None) => {
                     let elapsed = then.elapsed().as_secs();
+                    if elapsed >= next_save {
+                        next_save = elapsed + 15 * 60;
+                        ui.auto_save(&game, crate::saves::Reason::Timed);
+                    }
                     if elapsed >= counted + 30
                         && ui.update(|db| {
                             if let Some(g) = db.games.iter_mut().find(|g| g.id == game.id) {
@@ -1145,6 +1172,7 @@ impl Ui {
                     g.seconds = g.seconds.saturating_add(then.elapsed().as_secs() - counted)
                 }
             });
+            ui.auto_save(&game, crate::saves::Reason::Exit);
             ui.render();
             glib::ControlFlow::Break
         });

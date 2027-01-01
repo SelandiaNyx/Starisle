@@ -1093,7 +1093,10 @@ impl Ui {
             }
             let rm = btn("", "移出游戏库", "danger", 0);
             rm.set_sensitive(
-                !shared && !archived_shared && !self.running.borrow().contains(&game.id),
+                !shared
+                    && !archived_shared
+                    && !self.running.borrow().contains(&game.id)
+                    && !self.saves.locked(&game.id),
             );
             if shared || archived_shared {
                 rm.set_tooltip_text(Some(
@@ -1115,6 +1118,10 @@ impl Ui {
         );
         let ui = self.clone();
         b.connect_clicked(move |b| {
+            if !new && ui.saves.locked(&game.id) {
+                complain(&error, "请等待此游戏的存档任务完成。");
+                return;
+            }
             let mut g = game.clone();
             g.title = val(&title);
             g.exe = PathBuf::from(val(&exe));
@@ -1160,6 +1167,9 @@ impl Ui {
                 if let Some(other) = import::candidate(&g.exe, true) {
                     g.game_version = other.game_version;
                     g.engine = other.engine
+                }
+                if g.exe.parent() != game.exe.parent() {
+                    g.save_dir = None;
                 }
                 g.last_good = None;
                 g.origin = None;

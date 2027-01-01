@@ -24,7 +24,7 @@ fn read_metadata(d: &Path, p: &Path) -> Option<String> {
         .ok()?;
     Some(text)
 }
-fn internal_title(g: &Game) -> Option<String> {
+pub(crate) fn internal_title(g: &Game) -> Option<String> {
     let d = dir(g);
     for p in ["www/data/System.json", "data/System.json"] {
         let title = read_metadata(d, Path::new(p))
@@ -64,7 +64,7 @@ fn split_title(title: &str) -> (String, Option<String>) {
     }
     (key, number)
 }
-fn useful(s: &str) -> bool {
+pub(crate) fn useful(s: &str) -> bool {
     !matches!(
         s,
         "" | "game"
@@ -170,7 +170,7 @@ pub struct LocalFile {
     pub config: bool,
     pub conflict: bool,
 }
-fn classify(p: &Path) -> Option<bool> {
+pub(crate) fn classify(p: &Path) -> Option<bool> {
     let name = p.file_name()?.to_str()?.to_lowercase();
     let ext = p
         .extension()

@@ -114,7 +114,7 @@ impl Ui {
                 let ok=buttons(&foot,"确认切换");
                 let ui=ui.clone();let id=id.clone();let editor=editor.downgrade();
                 ok.connect_clicked(move|b|{
-                    if ui.running.borrow().contains(&id)||ui.storing.get(){complain(&error,"请先关闭游戏并等待文件任务结束。");return}
+                    if ui.running.borrow().contains(&id)||ui.saves.locked(&id)||ui.storing.get(){complain(&error,"请先关闭游戏并等待文件任务结束。");return}
                     let Some(mut current)=ui.lib.borrow().games.iter().find(|g|g.id==id).cloned()else{return};
                     if let Err(e)=crate::upgrade::switch(&mut current,index){complain(&error,&e);return}
                     let next=current.id.clone();

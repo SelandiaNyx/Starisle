@@ -14,3 +14,7 @@
 *.bundle
 *.tar.gz
 .env
+
+/save-backups/
+/save-index/
+/Starisle-Saves/

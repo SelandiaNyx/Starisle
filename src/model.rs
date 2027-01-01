@@ -65,6 +65,8 @@ pub struct Game {
     pub runner: Runner,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_good: Option<crate::runtimes::inventory::Choice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_dir: Option<PathBuf>,
     pub cover: PathBuf,
     pub workdir: PathBuf,
     pub args: String,
@@ -123,6 +125,7 @@ pub struct Library {
     pub version: u32,
     pub games: Vec<Game>,
     pub config: Config,
+    pub saves: crate::saves::Settings,
     pub list: bool,
     pub order: u32,
 }
@@ -132,6 +135,7 @@ impl Default for Library {
             version: 2,
             games: vec![],
             config: Config::default(),
+            saves: Default::default(),
             list: false,
             order: 0,
         }

@@ -282,7 +282,7 @@ pub fn mounts(base: &Path, g: &Game) -> Res<Vec<(PathBuf, PathBuf)>> {
         Ok(vec![])
     }
 }
-fn rename(a: &Path, b: &Path, flags: u32) -> Res<()> {
+pub(crate) fn rename(a: &Path, b: &Path, flags: u32) -> Res<()> {
     let a = CString::new(a.as_os_str().as_bytes()).map_err(err)?;
     let b = CString::new(b.as_os_str().as_bytes()).map_err(err)?;
     // Paths live through the syscall. Exchange never creates a missing-name interval.

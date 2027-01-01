@@ -93,3 +93,5 @@ dropdown popover listview row:selected{background:#1d4142;color:#76f0d1;}
 button.runtime-default:disabled{opacity:1;background:transparent;border-color:transparent;color:#6ce3c6;}
 progressbar.runtime-progress trough{background:#334459;border:none;border-radius:6px;min-height:6px;}
 progressbar.runtime-progress progress{min-width:2px;margin:0;background:#6ce3c6;border:none;border-radius:6px;min-height:6px;}
+.save-cover{border-radius:9px;background:#22354b;}
+.save-confirm{background:#1b2e36;border:1px solid #315259;border-radius:10px;}

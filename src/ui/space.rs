@@ -1,7 +1,7 @@
 use super::*;
 use crate::sharing::{self, Report};
 
-fn size(bytes: u64) -> String {
+pub(super) fn size(bytes: u64) -> String {
     if bytes >= 1 << 30 {
         format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
     } else if bytes >= 1 << 20 {
@@ -359,6 +359,7 @@ impl Ui {
             || self.checking.get()
             || self.indexing.get()
             || self.busy.get()
+            || self.saves.busy()
             || !self.running.borrow().is_empty()
         {
             self.notify("请先关闭运行中的游戏，等待其他任务完成。");
