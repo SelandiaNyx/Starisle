@@ -89,6 +89,9 @@ pub struct Game {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previous: Vec<Game>,
     pub origin: Option<(PathBuf, PathBuf)>,
+    // The extraction root can be one level above the launcher.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_dir: Option<PathBuf>,
     // Only a live import can authorize removing a source. Never deserialize this.
     #[serde(skip)]
     pub incoming: Option<crate::storage::managed::Source>,

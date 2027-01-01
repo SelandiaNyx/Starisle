@@ -3,6 +3,7 @@
 use super::*;
 use crate::archive::Staging;
 use std::sync::Arc;
+pub mod bulk;
 
 pub fn select(path: &Path, base: &Path, db: &Library) -> Res<Option<Root>> {
     if path.as_os_str().is_empty() {
@@ -24,7 +25,10 @@ pub fn select(path: &Path, base: &Path, db: &Library) -> Res<Option<Root>> {
             .games
             .iter()
             .flat_map(|g| std::iter::once(g).chain(&g.previous))
-            .any(|g| g.exe.parent().is_some_and(|dir| p.starts_with(dir)))
+            .any(|g| {
+                g.exe.parent().is_some_and(|dir| p.starts_with(dir))
+                    || g.install_dir.as_ref().is_some_and(|d| p.starts_with(d))
+            })
     {
         return Err("请选择独立的游戏总目录，避开启动器数据、存档备份和单款游戏目录。".into());
     }
@@ -124,6 +128,9 @@ pub struct Source {
     unpacked: Option<Arc<Snapshot>>,
 }
 impl Source {
+    pub fn target(&self) -> &Root {
+        &self.target
+    }
     pub fn in_place(&self) -> bool {
         self.path.starts_with(&self.target.path)
     }
@@ -150,11 +157,19 @@ impl Source {
         }
         Ok(())
     }
-    pub fn before_extract(&self, base: &Path) -> Res<()> {
+    pub fn retarget(&mut self, path: &Path, target: &Root) -> Res<()> {
+        if self.unpacked.is_some() || path != self.path {
+            return Err("请在解压前更改存放目录。".into());
+        }
+        self.check()?;
+        self.target = target.clone();
+        Ok(())
+    }
+    pub fn before_extract(&self, file: &Path) -> Res<()> {
         self.check()?;
         self.target.check()?;
-        if self.target.path != base {
-            return Err("游戏存放目录已更改。".into());
+        if self.path != file {
+            return Err("来源压缩包已更改。".into());
         }
         Ok(())
     }
@@ -213,12 +228,15 @@ fn system_dir(p: &Path) -> bool {
         .any(|s| p.starts_with(s))
 }
 
-fn validate_source(base: &Path, db: &Library, src: &Source) -> Res<()> {
+fn validate_source(base: &Path, db: &Library, src: &Source, moving: Option<&str>) -> Res<()> {
     let p = &src.path;
     db.config.check_game_disk(p)?;
     let cfg = &db.config;
     let uses = |s: &str| Path::new(s).starts_with(p);
-    let reserved = overlaps(base, p)
+    let imported = base.join("imports");
+    let legacy = moving.is_some() && p.starts_with(&imported) && p != &imported;
+    let reserved = (overlaps(base, p) && !legacy)
+        || cfg.game_dir.as_ref().is_some_and(|r| r.path.starts_with(p))
         || overlaps(&db.saves.location(base).dir, p)
         || std::env::current_exe().is_ok_and(|exe| exe.starts_with(p))
         || cfg.archive_dir.starts_with(p)
@@ -228,8 +246,10 @@ fn validate_source(base: &Path, db: &Library, src: &Source) -> Res<()> {
             .games
             .iter()
             .flat_map(|g| std::iter::once(g).chain(&g.previous))
+            .filter(|g| Some(g.id.as_str()) != moving)
             .any(|g| {
                 g.exe.parent().is_some_and(|dir| overlaps(dir, p))
+                    || g.install_dir.as_ref().is_some_and(|dir| overlaps(dir, p))
                     || [&g.cover, &g.workdir, &g.prefix]
                         .into_iter()
                         .chain(g.save_dir.iter())
@@ -261,7 +281,7 @@ fn validate_source(base: &Path, db: &Library, src: &Source) -> Res<()> {
     Ok(())
 }
 
-fn vacant(target: &Path, source: &Source) -> Res<PathBuf> {
+fn vacant(target: &Path, source: &Source, preferred: Option<&str>) -> Res<PathBuf> {
     let name = if source.unpacked.is_some() {
         source.path.file_stem()
     } else {
@@ -269,6 +289,9 @@ fn vacant(target: &Path, source: &Source) -> Res<PathBuf> {
     }
     .and_then(|v| v.to_str())
     .ok_or("来源路径无效")?;
+    let name = preferred
+        .filter(|n| Path::new(n).file_name() == Some(std::ffi::OsStr::new(n)))
+        .unwrap_or(name);
     let name = if name.starts_with('.') || name.is_empty() {
         "游戏"
     } else {
@@ -319,21 +342,36 @@ impl Placement {
             staged,
             removals: Vec::new(),
         };
-        let Some(target) = &db.config.game_dir else {
-            if items.iter().any(|g| g.incoming.is_some()) {
-                return Err("存放目录已变更，请重新扫描。".into());
-            }
-            return Ok(plan);
-        };
-        db.config.check_game_disk(&target.path)?;
+        // A per-game override must not place another installation inside a
+        // folder that this same batch will subsequently remove.
+        let moving = items
+            .iter()
+            .filter_map(|g| g.incoming.as_ref())
+            .filter(|s| s.unpacked.is_none() && !s.in_place())
+            .map(|s| s.path.as_path())
+            .collect::<HashSet<_>>();
+        if items
+            .iter()
+            .filter_map(|g| g.incoming.as_ref())
+            .any(|s| s.target.path.ancestors().any(|p| moving.contains(p)))
+        {
+            return Err("存放目录位于本批将移动的游戏中，请改选独立目录。".into());
+        }
         for game in items {
-            let src = game
-                .incoming
-                .take()
-                .filter(|s| s.target == *target)
-                .ok_or("游戏存放目录或来源已改变，请重新扫描。")?;
+            let Some(src) = game.incoming.take() else {
+                if db.config.game_dir.is_some() {
+                    return Err("游戏存放目录已更改，请重新扫描。".into());
+                }
+                if let Some(stage) = plan.staged.iter().find(|s| game.exe.starts_with(&s.path)) {
+                    game.install_dir = Some(stage.path.clone());
+                }
+                continue;
+            };
+            let target = src.target();
+            target.check()?;
+            db.config.check_game_disk(&target.path)?;
             src.check()?;
-            validate_source(base, db, &src)?;
+            validate_source(base, db, &src, None)?;
             if !game.exe.is_file() || game.exe.is_symlink() {
                 return Err("启动程序不存在或为链接。".into());
             }
@@ -345,7 +383,7 @@ impl Placement {
             if src.unpacked.is_none() && src.in_place() {
                 continue;
             }
-            let dest = vacant(&target.path, &src)?;
+            let dest = vacant(&target.path, &src, None)?;
             let (original, installed) = if let Some(before) = &src.unpacked {
                 let stage = plan
                     .staged
@@ -366,13 +404,11 @@ impl Placement {
                 repath(game, &old, &dest);
                 // A future download with this filename is a new candidate.
                 game.origin = None;
+                game.install_dir = Some(dest.clone());
                 (None, (**before).clone())
             } else {
-                let original = Snapshot::read(&src.path, false)?;
-                moves::copy(&src.path, &dest, true)?;
-                plan.staged.push(Staging::track(dest.clone())?);
-                repath(game, &src.path, &dest);
-                (Some(original), Snapshot::read(&dest, false)?)
+                plan.copy_folder(game, src, dest)?;
+                continue;
             };
             sync(&target.path)?;
             src.check()?;
@@ -386,8 +422,28 @@ impl Placement {
                 installed,
             });
         }
-        target.check()?;
+        for job in &plan.removals {
+            job.source.target.check()?;
+        }
         Ok(plan)
+    }
+    fn copy_folder(&mut self, game: &mut Game, src: Source, dest: PathBuf) -> Res<()> {
+        let original = Snapshot::read(&src.path, false)?;
+        moves::copy(&src.path, &dest, true)?;
+        self.staged.push(Staging::track(dest.clone())?);
+        repath(game, &src.path, &dest);
+        src.target.check()?;
+        src.check()?;
+        if !game.exe.is_file() {
+            return Err("目标启动文件不可用。".into());
+        }
+        self.removals.push(Removal {
+            installed: Snapshot::read(&dest, false)?,
+            source: src,
+            original: Some(original),
+            dest,
+        });
+        Ok(())
     }
 
     // The update dialog can migrate saves into the new copy. Only those

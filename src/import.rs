@@ -16,6 +16,18 @@ pub struct Group {
     pub choices: Vec<Game>,
 }
 impl Group {
+    pub fn set_destination(&self, game: &mut Game, target: &Root) -> Res<()> {
+        if !self.choices.iter().any(|g| g.id == game.id) || !game.exe.starts_with(&self.source) {
+            return Err("来源与当前游戏不符，请重新扫描。".into());
+        }
+        target.check()?;
+        if let Some(scanned) = &mut game.incoming {
+            scanned.retarget(&self.source, target)?;
+        } else {
+            game.incoming = Source::capture(&self.source, Some(target))?;
+        }
+        Ok(())
+    }
     pub fn multiple(&self) -> bool {
         self.choices.len() > 1
     }
@@ -307,9 +319,13 @@ fn extract_package(
     base: &Path,
     incoming: &mut Option<Source>,
 ) -> Res<Staging> {
-    if let Some(source) = incoming.as_ref() {
-        source.before_extract(base)?;
-    }
+    let base = if let Some(source) = incoming.as_ref() {
+        let path = &source.target().path;
+        source.before_extract(file)?;
+        path.as_path()
+    } else {
+        base
+    };
     let stage = passwords.extract(file, base, incoming.is_some())?;
     if let Some(source) = incoming {
         source.extracted(&stage)?;

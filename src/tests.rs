@@ -1085,3 +1085,38 @@ fn pe_product_version_is_distinct_from_engine_and_library_versions() {
     g.detect_version();
     assert_eq!(g.display_title(), "Demo");
 }
+
+#[test]
+fn bulk_preview_sizes_shared_files_without_restoring_until_confirmed() {
+    use crate::storage::managed::{self, bulk::Preview};
+    let t = Temp::make();
+    let base = t.0.join("data");
+    let dest = t.0.join("dest");
+    fs::create_dir(&base).unwrap();
+    fs::create_dir(&dest).unwrap();
+    let src = t.0.join("existing");
+    let g = mv(&base, src.to_str().unwrap(), "1.6.2");
+    let mut db = Library {
+        games: vec![g.clone()],
+        ..Default::default()
+    };
+    let root = managed::select(&dest, &base, &db).unwrap().unwrap();
+    let before = Preview::scan(&base, &db, root.clone())
+        .unwrap()
+        .ready
+        .remove(0)
+        .bytes;
+    let path = "www/js/rpg_core.js";
+    let data = fs::read(src.join(path)).unwrap();
+    let reclaim = sharing::scan(&base, &db.games).remove(0).plan.unwrap();
+    sharing::reclaim(&base, &db.games, &g, &reclaim).unwrap();
+    let item = Preview::scan(&base, &db, root).unwrap().ready.remove(0);
+    assert!(item.shared);
+    assert_eq!(item.bytes, before);
+    assert!(fs::read(src.join(path)).unwrap().is_empty());
+    let job = item.prepare(&base, &db).unwrap();
+    drop(job.save(&base, &mut db).unwrap());
+    assert!(!sharing::managed(&base, &db.games[0]));
+    assert_eq!(fs::read(src.join(path)).unwrap(), data);
+    assert_eq!(fs::read(dest.join("existing").join(path)).unwrap(), data);
+}

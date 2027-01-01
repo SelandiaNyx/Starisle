@@ -1,4 +1,5 @@
 use super::*;
+mod bulk;
 use super::{
     dialogs::{buttons, complain, input, parent, window},
     insights::{bar, inner, metrics, panel},
@@ -378,6 +379,13 @@ impl Ui {
         header.append(&txt("硬盘与空间", "h1"));
         header.append(&space());
         if tab == 0 {
+            let bulk = btn("folder", "一键迁移游戏", "", 1);
+            let ui = self.clone();
+            bulk.connect_clicked(move |_| ui.bulk_dialog());
+            bulk.set_sensitive(
+                !self.storing.get() && !self.drives.scanning.get() && !db.games.is_empty(),
+            );
+            header.append(&bulk);
             let data = btn("", "迁移星屿数据", "", 0);
             let ui = self.clone();
             data.connect_clicked(move |_| ui.migrate_launcher());

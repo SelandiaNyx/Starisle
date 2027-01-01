@@ -1,15 +1,33 @@
 use super::*;
 mod password;
-use crate::archive;
 use crate::runtimes::{
     inventory::{self, Local},
     Family,
 };
+use crate::{
+    archive,
+    storage::{managed, Root},
+};
 use std::sync::mpsc;
 type Packed = Option<archive::Staging>;
+enum ImportLocation {
+    Ask,
+    Resolved(Option<Root>),
+}
 
-pub(super) fn import_notice(body: &Row, cfg: &Config, game: Option<&Game>) {
-    let Some(target) = &cfg.game_dir else { return };
+pub(super) fn import_notice(body: &Row, games: &[Game]) {
+    let mut targets = games
+        .iter()
+        .map(|g| g.incoming.as_ref().map(|s| s.target()));
+    let first = targets.next().flatten();
+    if targets.any(|v| v != first) {
+        body.append(&wrapped("本批游戏按各自选择的位置存放。指定了目录的游戏入库后，将删除原压缩包或移动整个源文件夹。","status"));
+        return;
+    }
+    let Some(target) = first else {
+        return;
+    };
+    let game = games.first().filter(|_| games.len() == 1);
     let dest = target.path.display();
     let message = match game.and_then(|g|g.incoming.as_ref().map(|s| (&s.path, g.origin.is_some()))) {
         Some((src, true)) => format!(
@@ -227,13 +245,67 @@ impl Ui {
         foot.append(&ok);
         w.present();
     }
+    fn destination_field(&self, body: &Row) -> gtk::Entry {
+        let db = self.lib.borrow();
+        let hint = db.config.game_dir.as_ref().map_or_else(
+            || "默认保留来源".to_owned(),
+            |r| format!("默认使用 {}", r.path.display()),
+        );
+        let (row, entry) = input("本次存放目录", "", "留空使用默认设置", Some(true));
+        body.append(&row);
+        let note = wrapped("", "small");
+        body.append(&note);
+        let cfg = db.config.clone();
+        let legacy = if cfg.game_dir.is_none() {
+            format!("，压缩包解压到 {}", cfg.archives(&self.root).display())
+        } else {
+            String::new()
+        };
+        let refresh = move |e: &gtk::Entry| {
+            let custom = !val(e).is_empty();
+            let text = if custom {
+                "仅本次生效，不会修改默认目录。".to_string()
+            } else {
+                format!("{hint}{legacy}。")
+            };
+            if custom || cfg.game_dir.is_some() {
+                note.set_text(&format!("{text}入库成功后将移动游戏文件夹或删除原压缩包。"));
+            } else {
+                note.set_text(&text);
+            }
+            e.set_icon_from_icon_name(
+                gtk::EntryIconPosition::Secondary,
+                custom.then_some("edit-clear-symbolic"),
+            );
+        };
+        refresh(&entry);
+        entry.connect_changed(refresh);
+        entry.connect_icon_release(|e, _| e.set_text(""));
+        entry
+    }
+    fn import_target(&self, entry: &gtk::Entry) -> Res<Option<Root>> {
+        let db = self.lib.borrow();
+        let path = val(entry);
+        let target = if path.is_empty() {
+            db.config.game_dir.clone()
+        } else {
+            managed::select(Path::new(&path), &self.root, &db)?
+        };
+        if let Some(t) = &target {
+            t.check()?;
+        }
+        Ok(target)
+    }
     pub(super) fn import_menu(self: &App) {
         if self.busy.get() {
             self.notify("正在扫描，请稍候。");
             return;
         }
-        let (w, body, foot, _) = window(&self.win, "导入游戏", 494);
+        let (w, body, foot, error) = window(&self.win, "导入游戏", 536);
         foot.set_visible(false);
+        body.set_spacing(7);
+        let folder = self.destination_field(&body);
+        folder.set_placeholder_text(Some("留空使用默认设置，可临时选择其他硬盘"));
         for (i, (ic, title, info, col)) in [
             (
                 "folder",
@@ -265,9 +337,9 @@ impl Ui {
         {
             let b = Button::new();
             let r = h(15);
-            margins(&r, 5, 8);
+            margins(&r, 5, 3);
             r.append(&icon(ic, 25, *col));
-            let desc = v(5);
+            let desc = v(3);
             desc.append(&txt(title, "h2"));
             desc.append(&wrapped(info, "muted"));
             r.append(&desc);
@@ -275,24 +347,23 @@ impl Ui {
             r.append(&icon("arrow", 17, 0));
             b.set_child(Some(&r));
             let ui = self.clone();
-            b.connect_clicked(move |b| {
-                parent(b).close();
-                ui.pick_source(i)
+            let folder = folder.clone();
+            let error = error.clone();
+            b.connect_clicked(move |b| match ui.import_target(&folder) {
+                Ok(target) => {
+                    parent(b).close();
+                    ui.choose_source(i, ImportLocation::Resolved(target));
+                }
+                Err(e) => complain(&error, &e),
             });
             body.append(&b)
-        }
-        let cfg = &self.lib.borrow().config;
-        if cfg.game_dir.is_some() {
-            import_notice(&body, cfg, None)
-        } else {
-            body.append(&wrapped(
-                &format!("默认解压位置    {}", cfg.archives(&self.root).display()),
-                "small",
-            ));
         }
         w.present();
     }
     pub(super) fn pick_source(self: &App, i: usize) {
+        self.choose_source(i, ImportLocation::Ask)
+    }
+    fn choose_source(self: &App, i: usize, destination: ImportLocation) {
         if self.busy.get() {
             self.notify("已有导入任务正在进行。");
             return;
@@ -323,7 +394,11 @@ impl Ui {
         let cb = move |choice: Result<gio::File, glib::Error>| match choice {
             Ok(f) => {
                 if let Some(p) = f.path() {
-                    ui.scan_source(p, i != 0)
+                    if let ImportLocation::Resolved(target) = destination {
+                        ui.scan_at(p, i != 0, target)
+                    } else {
+                        ui.scan_source(p, i != 0)
+                    }
                 } else {
                     ui.notify("请选择本地硬盘上的文件。")
                 }
@@ -342,7 +417,31 @@ impl Ui {
     pub(crate) fn inspect(self: &App, p: PathBuf) {
         self.scan_source(p, true)
     }
+    // Drag/drop, command-line opens, watched roots and empty-library shortcuts
+    // bypass the import menu. Resolve their destination before any unpacking.
     pub(super) fn scan_source(self: &App, p: PathBuf, allow_game_dir: bool) {
+        if self.storing.get() || self.busy.get() {
+            self.notify("请等待文件任务完成。");
+            return;
+        }
+        let (w, body, foot, error) = window(&self.win, "选择导入位置", 525);
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        body.append(&wrapped(&name, "h2"));
+        let folder = self.destination_field(&body);
+        let go = buttons(&foot, "继续导入");
+        w.set_default_widget(Some(&go));
+        folder.set_activates_default(true);
+        let ui = self.clone();
+        go.connect_clicked(move |b| match ui.import_target(&folder) {
+            Ok(target) => {
+                parent(b).close();
+                ui.scan_at(p.clone(), allow_game_dir, target)
+            }
+            Err(e) => complain(&error, &e),
+        });
+        w.present();
+    }
+    fn scan_at(self: &App, p: PathBuf, allow_game_dir: bool, target: Option<Root>) {
         if self.storing.get() || self.busy.replace(true) {
             self.notify("已有导入任务正在进行。");
             return;
@@ -363,8 +462,10 @@ impl Ui {
                 )
             })
             .collect::<Vec<_>>();
-        let base = self.lib.borrow().config.archives(&self.root);
-        let target = self.lib.borrow().config.game_dir.clone();
+        let base = target.as_ref().map_or_else(
+            || self.lib.borrow().config.archives(&self.root),
+            |r| r.path.clone(),
+        );
         let (progress, body, foot, _) = window(&self.win, "正在导入", 480);
         foot.set_visible(false);
         let spinner = gtk::Spinner::new();
@@ -461,15 +562,22 @@ impl Ui {
         );
         let groups = Rc::new(pending.groups);
         let count = groups.len();
-        import_notice(
-            &body,
-            &self.lib.borrow().config,
-            if count == 1 {
-                groups[0].choices.first()
-            } else {
-                None
-            },
-        );
+        if count == 1 {
+            import_notice(&body, &groups[0].choices[..1]);
+        } else if let Some(src) = &groups[0].choices[0].incoming {
+            body.append(&wrapped(
+                &format!(
+                    "本批存放到 {}。入库后移动所选文件夹或删除原包。",
+                    src.target().path.display()
+                ),
+                "status",
+            ));
+        } else {
+            body.append(&wrapped(
+                "本批默认保留来源，可为每款游戏单独指定存放目录。",
+                "small",
+            ));
+        }
         let multiple = groups.iter().filter(|g| g.multiple()).count();
         let packs = groups.iter().filter(|g| g.packed()).count();
         let stage = RefCell::new(pending.stage);
@@ -498,15 +606,24 @@ impl Ui {
         let singles = btn("", "仅选单启动项", "", 0);
         let none = btn("", "清空选择", "", 0);
         let proton = btn("", "Windows 统一用 Proton", "", 0);
+        let individual = gtk::CheckButton::with_label("逐款设置目录");
+        let mut overrides = vec![];
         if pending.batch {
             tools.append(&all);
             if multiple > 0 && multiple < count {
                 tools.append(&singles)
             }
             tools.append(&none);
+            tools.append(&individual);
             tools.append(&space());
             tools.append(&proton);
-            body.append(&tools)
+            body.append(&tools);
+            let note=wrapped("单独指定的目录仅对该游戏生效，留空跟随本批设置。指定位置后，入库成功将移动整个游戏文件夹或删除原包。","status");
+            individual
+                .bind_property("active", &note, "visible")
+                .sync_create()
+                .build();
+            body.append(&note);
         }
         let status = txt("", "muted");
         foot.append(&status);
@@ -655,6 +772,15 @@ impl Ui {
                 engine.set_text(&default.engine);
                 runner.set_selected(default.runner as u32);
             }
+            if pending.batch {
+                let (row, folder) = input("本款存放目录", "", "留空跟随本批设置", Some(true));
+                individual
+                    .bind_property("active", &row, "visible")
+                    .sync_create()
+                    .build();
+                col.append(&row);
+                overrides.push(folder);
+            }
             panel.append(&col);
             panel.append(&engine);
             panel.append(&runner);
@@ -737,7 +863,9 @@ impl Ui {
         let ui = self.clone();
         save.connect_clicked(move |b| {
             let mut chosen = vec![];
-            for (group, (c, title, dd, runner)) in groups.iter().zip(rows.iter()) {
+            for (index, (group, (c, title, dd, runner))) in
+                groups.iter().zip(rows.iter()).enumerate()
+            {
                 if !c.is_active() {
                     continue;
                 }
@@ -765,6 +893,18 @@ impl Ui {
                     return;
                 };
                 game.runner = r;
+                if pending.batch && individual.is_active() {
+                    let path = val(&overrides[index]);
+                    if !path.is_empty() {
+                        let result = managed::select(Path::new(&path), &ui.root, &ui.lib.borrow())
+                            .and_then(|r| r.ok_or_else(|| "请选择存放目录。".into()))
+                            .and_then(|target| group.set_destination(&mut game, &target));
+                        if let Err(e) = result {
+                            complain(&error, &format!("{} · {e}", game.title));
+                            return;
+                        }
+                    }
+                }
                 chosen.push(game)
             }
             if chosen.is_empty() {
@@ -838,14 +978,14 @@ impl Ui {
             .and_then(|r| r.path.to_str())
             .unwrap_or_default();
         let (row, games) = input(
-            "游戏存放目录",
+            "默认游戏存放目录",
             current,
             "留空时保留原位置和压缩包",
             Some(true),
         );
         body.append(&row);
         let note=wrapped(
-            "设置后，新导入的游戏会统一存放到这里。校验并入库成功后，自动删除原压缩包或整个源游戏文件夹。已有游戏不受影响。",
+            "导入时可临时换目录。指定位置后，入库成功会移动整个游戏文件夹或删除原包。已有游戏可在「硬盘与空间」一键迁移。",
             "muted",
         );
         body.append(&note);
@@ -1031,7 +1171,7 @@ impl Ui {
         }
         let cfg = self.lib.borrow().config.clone();
         if new {
-            import_notice(&body, &cfg, Some(&game));
+            import_notice(&body, std::slice::from_ref(&game));
         }
         let (row, title) = input("游戏名称", &game.title, "输入游戏名称", None);
         body.append(&row);
@@ -1329,6 +1469,7 @@ impl Ui {
                 }
                 if g.exe.parent() != game.exe.parent() {
                     g.save_dir = None;
+                    g.install_dir = None;
                 }
                 g.last_good = None;
                 g.origin = None;

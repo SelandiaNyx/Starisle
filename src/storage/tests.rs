@@ -567,3 +567,5 @@ mod managed_import {
         assert_eq!(db.games[0].exe, old.exe);
     }
 }
+
+mod migration;

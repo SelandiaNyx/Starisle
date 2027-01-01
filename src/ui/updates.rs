@@ -241,15 +241,7 @@ impl Ui {
         }
         let (w, body, foot, error) = window(&self.win, "确认游戏更新", 646);
         body.append(&wrapped(&format!("共 {} 款，{} 款需要核对。更新会替换库中条目，旧目录和共享清单保留，可在「记录与版本」切回。",items.len(),review.len()),"muted"));
-        dialogs::import_notice(
-            &body,
-            &db.config,
-            if items.len() == 1 {
-                items.first()
-            } else {
-                None
-            },
-        );
+        dialogs::import_notice(&body, &items);
         let games = Rc::new(db.games.clone());
         let mut reviews = vec![];
         for (i, found) in review {
@@ -377,7 +369,7 @@ impl Ui {
             jobs.push((old.clone(), *i, choices.local.clone()));
         }
         let snapshot = db.clone();
-        let managed = db.config.game_dir.is_some();
+        let managed = items.iter().any(|g| g.incoming.is_some());
         drop(db);
         if self.storing.replace(true) {
             self.notify("请等待文件处理完成。");

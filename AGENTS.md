@@ -26,6 +26,8 @@
 
 启动器设置的 game_dir 与旧的 archive_dir 分开保存。前者需要用户显式选择并校验硬盘标记。导入事务见 src/storage/managed.rs，保存顺序见 src/ui/updates.rs。来源授权只在本次导入中有效，不能从游戏库的 origin 推导删除操作。必须先校验副本、提交游戏库，再清理成功入库项目的来源。测试只用隔离目录中的可丢弃文件。
 
+默认目录只提供初始选择。导入菜单、拖放和逐款覆盖在 src/ui/dialogs.rs 解析，各游戏通过当前扫描的 Source 传递目标，禁止临时改写全局默认值。批量迁移在 src/storage/managed/bulk.rs 与 src/ui/disks/bulk.rs。预览不能恢复共享文件或移动游戏。确认后逐版本校验并持久化，每次提交后只清理本次已确认的目录。历史压缩包路径不参与删除。回归测试见 src/storage/tests/migration.rs。
+
 ## 多硬盘和迁移排查
 
 先使用 `./starisle --check-data` 检查。数据迁移后从最初目录的 .starisle-location.json 定位当前数据目录。核对 .starisle-data、游戏盘的 .starisle-library 标记以及硬盘实际挂载位置。不得把旧副本误认为最新进度。不要手动修改历史存档索引，恢复时按旧数据目录和 past_dirs 解析路径。

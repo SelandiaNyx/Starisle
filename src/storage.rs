@@ -257,6 +257,12 @@ fn repath(g: &mut Game, old: &Path, new: &Path) {
     for s in [&mut g.wine, &mut g.proton, &mut g.umu] {
         rebase_text(s, old, new)
     }
+    if let Some(dir) = &mut g.install_dir {
+        rebase(dir, old, new);
+        if !g.exe.starts_with(&*dir) {
+            g.install_dir = None;
+        }
+    }
     if let Some((src, _)) = &mut g.origin {
         rebase(src, old, new)
     }
