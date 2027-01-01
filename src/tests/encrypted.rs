@@ -408,3 +408,76 @@ fn bcj2_aes_asset_names_round_trip_as_distinct_unix_bytes() {
     drop(pending);
     assert!(file.is_file());
 }
+
+#[test]
+fn nested_encryption_reuses_outer_key_and_remembers_inner_exception() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let inner = t.0.join("parts");
+    fs::create_dir_all(&inner).unwrap();
+    pack(&src, &inner.join("A.7z"), &["-mhe=off"], "outer");
+    pack(&src, &inner.join("B.7z"), &["-mhe=on"], "separate");
+    let file = packs.join("Both.7z");
+    pack_files(&inner, &file, &["-mhe=off"], "outer", &["A.7z", "B.7z"]);
+    let mut preview = import::scan_with(&file, &base, &[], true, script(vec![]), None).unwrap();
+    assert_eq!(preview.bundles.len(), 1);
+    assert!(!base.exists());
+    preview.passwords = script(vec![
+        ("Both.7z", false, key("incorrect")),
+        ("Both.7z", true, key("outer")),
+        ("B.7z", true, key("separate")),
+    ]);
+    let p = preview
+        .open_bundles(
+            vec![import::inner::Selection {
+                split: true,
+                indices: vec![0, 1],
+            }],
+            &base,
+        )
+        .unwrap();
+    let games = p.groups.iter().map(|g| g.choose(None).unwrap()).collect();
+    let out = import::expand_ready(games, &base, p.passwords, p.prepared);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.games.len(), 2);
+    for g in &out.games {
+        assert_eq!(fs::read(&g.exe).unwrap(), b"MZ fixture");
+        let json = serde_json::to_string(g).unwrap();
+        assert!(!json.contains("separate") && !json.contains(".starisle-import-"));
+    }
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    drop(out);
+    assert!(file.exists() && fs::read_dir(base).unwrap().count() == 0);
+}
+
+#[test]
+fn nested_member_password_cancellation_rolls_back_all_stages() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let inner = t.0.join("input");
+    fs::create_dir_all(&inner).unwrap();
+    for name in ["A.7z", "B.7z"] {
+        pack(&src, &inner.join(name), &["-mhe=off"], name);
+    }
+    let file = packs.join("Pair.7z");
+    pack_files(&inner, &file, &["-mhe=off"], "A.7z", &["A.7z", "B.7z"]);
+    let keys = script(vec![
+        ("Pair.7z", false, key("A.7z")),
+        ("B.7z", true, Answer::Cancel),
+    ]);
+    let p = import::scan_with(&file, &base, &[], true, keys, None)
+        .unwrap()
+        .open_bundles(
+            vec![import::inner::Selection {
+                split: true,
+                indices: vec![0, 1],
+            }],
+            &base,
+        )
+        .unwrap();
+    let games = p.groups.iter().map(|g| g.choose(None).unwrap()).collect();
+    let out = import::expand_ready(games, &base, p.passwords, p.prepared);
+    assert_eq!(out.errors, ["已取消导入。"]);
+    assert!(out.games.is_empty() && out.stages.is_empty());
+    assert!(file.exists() && fs::read_dir(base).unwrap().count() == 0);
+}

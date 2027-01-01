@@ -1,3 +1,4 @@
+pub mod inner;
 use crate::{
     archive::{self, Staging},
     launch::executable,
@@ -95,6 +96,8 @@ impl Group {
 pub struct Pending {
     pub groups: Vec<Group>,
     pub stage: Option<Staging>,
+    pub bundles: Vec<inner::Bundle>,
+    pub prepared: inner::Ready,
     pub passwords: archive::Passwords,
     pub skipped: usize,
     pub errors: Vec<String>,
@@ -109,6 +112,9 @@ impl Pending {
         for (i, group) in self.groups.iter().enumerate() {
             if !selected.contains(&i) {
                 continue;
+            }
+            if self.prepared.contains_key(&group.source) {
+                return Err("每个内层包只能选择一个启动程序。".into());
             }
             let branches = group.branches();
             let count = branches.len();
@@ -393,8 +399,7 @@ pub(crate) fn local_choices(folder: &Path) -> Res<Vec<Game>> {
     Ok(found)
 }
 
-fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game>> {
-    let entries = passwords.entries(file)?;
+fn packed_games(file: &Path, entries: &[(PathBuf, bool)]) -> Res<Vec<Game>> {
     // A distribution may put everything under one outer wrapper. Only use
     // the extra level when the ordinary search would return no launcher.
     let wrapped = entries
@@ -410,7 +415,7 @@ fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game
     let mut seen = HashSet::new();
     let mut launchers = Vec::new();
     let mut dirs = HashSet::new();
-    for (path, exec) in &entries {
+    for (path, exec) in entries {
         // Engine probes never address paths deeper than www/js/... below the launcher.
         let depth = path.components().count();
         if depth <= limit + 2 {
@@ -450,11 +455,6 @@ fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game
         if games.len() > 5000 {
             return Err("压缩包内的启动文件超过 5000 个。".into());
         }
-    }
-    if games.is_empty() && entries.iter().any(|(p, _)| is_pack(p)) {
-        return Err(
-            "包内还有压缩包，没有找到可直接启动的程序。请先解开外层，再导入里面的压缩包。".into(),
-        );
     }
     Ok(games)
 }
@@ -600,15 +600,16 @@ pub fn scan_with(
                 }
             };
             let result = if ty.is_dir() {
-                local_choices(&source)
+                local_choices(&source).map(Some)
             } else {
-                packed_games(&source, &mut pending.passwords)
+                pending.inspect_package(&source, &incoming)
             };
             if pending.passwords.cancelled {
                 return Err("已取消导入。".into());
             }
             match result {
-                Ok(choices) => {
+                Ok(None) => continue,
+                Ok(Some(choices)) => {
                     count += choices.len();
                     if count > 5000 {
                         return Err("启动文件超过 5000 个，请分批扫描。".into());
@@ -633,7 +634,9 @@ pub fn scan_with(
             return Err("这个压缩包已经在游戏库中。".into());
         }
         let mut incoming = Source::capture(&p, target)?;
-        let mut choices = packed_games(&p, &mut pending.passwords)?;
+        let Some(mut choices) = pending.inspect_package(&p, &incoming)? else {
+            return Ok(pending);
+        };
         if !choices.is_empty() {
             let stage = extract_package(&mut pending.passwords, &p, base, &mut incoming)?;
             for g in &mut choices {
@@ -659,7 +662,7 @@ pub fn scan_with(
             Source::capture(dir, target)?,
         );
     }
-    if pending.groups.is_empty() {
+    if pending.groups.is_empty() && pending.bundles.is_empty() {
         if let Some(first) = pending.errors.first() {
             return Err(format!(
                 "没有可导入的游戏，{} 项读取失败。\n{first}",
@@ -691,7 +694,16 @@ pub struct Expanded {
 pub fn expand(items: Vec<Game>, base: &Path) -> Expanded {
     expand_with(items, base, archive::Passwords::default())
 }
-pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwords) -> Expanded {
+#[cfg(test)]
+pub fn expand_with(items: Vec<Game>, base: &Path, passwords: archive::Passwords) -> Expanded {
+    expand_ready(items, base, passwords, inner::Ready::default())
+}
+pub fn expand_ready(
+    items: Vec<Game>,
+    base: &Path,
+    mut passwords: archive::Passwords,
+    mut prepared: inner::Ready,
+) -> Expanded {
     let mut result = Expanded {
         games: vec![],
         stages: vec![],
@@ -711,7 +723,17 @@ pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwo
             continue;
         }
         let mut incoming = games[0].incoming.clone();
-        let stage = match extract_package(&mut passwords, &file, base, &mut incoming) {
+        let extracted = match prepared.remove(&file) {
+            Some(bundle) => bundle.expand(
+                &mut passwords,
+                base,
+                &mut games,
+                &mut incoming,
+                &mut result.errors,
+            ),
+            None => extract_package(&mut passwords, &file, base, &mut incoming),
+        };
+        let stage = match extracted {
             Err(_) if passwords.cancelled => {
                 return Expanded {
                     games: vec![],
@@ -763,7 +785,7 @@ pub(crate) fn check_package<'a>(games: impl Iterator<Item = &'a Game> + Clone) -
             (None, None) => Path::new(""),
             (Some((dir, n)), Some((base, _)))
                 if *n == total
-                    && total > 1
+                    && total >= 1
                     && dir.parent() == base.parent()
                     && !dir.as_os_str().is_empty()
                     && rel.starts_with(dir)

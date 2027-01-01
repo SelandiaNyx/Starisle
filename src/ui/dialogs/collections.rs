@@ -6,6 +6,7 @@ impl Ui {
             .groups
             .iter()
             .enumerate()
+            .filter(|(_, group)| !pending.prepared.contains_key(&group.source))
             .filter_map(|(i, group)| {
                 let branches = group.branches();
                 (!branches.is_empty()).then_some((i, group, branches))

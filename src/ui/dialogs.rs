@@ -1,5 +1,6 @@
 use super::*;
 mod collections;
+mod inner;
 mod password;
 use crate::runtimes::{
     inventory::{self, Local},
@@ -19,7 +20,7 @@ enum ImportLocation {
 pub(super) fn import_notice(body: &Row, games: &[Game]) {
     if games.iter().any(|g| g.package_member.is_some()) {
         body.append(&wrapped(
-            "合集会完整解压到同一位置。只选部分游戏时保留原包。",
+            "同一合集共用存放位置。只导入部分游戏时保留原包。",
             "status",
         ));
     }
@@ -329,7 +330,7 @@ impl Ui {
             (
                 "archive",
                 "从压缩包导入",
-                "支持 ZIP、7z 和 RAR，加密包会提示输入密码",
+                "支持 ZIP、7z、RAR，加密包和内层压缩包",
                 3,
             ),
             (
@@ -523,33 +524,35 @@ impl Ui {
             }
             progress.close();
             match res {
-                Ok(mut pending) => {
-                    if ui.lib.borrow().config.prefer_wine {
-                        for g in pending
-                            .groups
-                            .iter_mut()
-                            .flat_map(|group| &mut group.choices)
-                        {
-                            if g.runner == Runner::Proton {
-                                g.runner = Runner::Wine
-                            }
-                        }
-                    }
-                    if !pending.batch && !pending.groups[0].multiple() {
-                        let game = pending.groups[0].choices.pop().unwrap();
-                        ui.route(
-                            vec![game],
-                            pending.stage.into_iter().collect(),
-                            super::updates::Mode::Single,
-                        );
-                    } else {
-                        ui.review_groups(pending)
-                    }
-                }
+                Ok(pending) if !pending.bundles.is_empty() => ui.choose_inner(pending),
+                Ok(pending) => ui.scanned(pending),
                 Err(msg) => ui.problem("导入提示", &msg),
             }
             glib::ControlFlow::Break
         });
+    }
+    fn scanned(self: &App, mut pending: import::Pending) {
+        if self.lib.borrow().config.prefer_wine {
+            for g in pending
+                .groups
+                .iter_mut()
+                .flat_map(|group| &mut group.choices)
+            {
+                if g.runner == Runner::Proton {
+                    g.runner = Runner::Wine
+                }
+            }
+        }
+        if !pending.batch && !pending.groups[0].multiple() {
+            let game = pending.groups[0].choices.pop().unwrap();
+            self.route(
+                vec![game],
+                pending.stage.into_iter().collect(),
+                super::updates::Mode::Single,
+            );
+        } else {
+            self.review_groups(pending)
+        }
     }
     fn finish_import(self: &App, items: Vec<Game>, stage: &RefCell<Packed>) -> bool {
         self.route(
@@ -572,14 +575,43 @@ impl Ui {
         let groups = Rc::new(pending.groups);
         let count = groups.len();
         let per_game = pending.batch && pending.stage.is_none();
+        let has_inner = !pending.prepared.is_empty();
+        let prepared = Rc::new(RefCell::new(pending.prepared));
+        let on_close = prepared.clone();
+        w.connect_close_request(move |_| {
+            on_close.take();
+            glib::Propagation::Proceed
+        });
         let split_pack = groups.iter().any(|g| g.choices[0].package_member.is_some());
-        if split_pack {
+        if has_inner {
+            body.append(&wrapped("内层包只解压选中的游戏，同一外层包共用存放位置。只选部分、跳过项目或外层另有文件时会保留原包。","status"));
+        } else if split_pack {
             body.append(&wrapped(
                 "同一合集包共用存放目录，只完整解压一次。仅导入部分游戏时会保留原包。",
                 "status",
             ));
         }
-        if count == 1 {
+        if has_inner && count == 1 {
+            if let Some(src) = &groups[0].choices[0].incoming {
+                let g = &groups[0];
+                let partial = g.choices[0]
+                    .package_member
+                    .as_ref()
+                    .is_some_and(|(_, count)| *count > 1)
+                    || prepared.borrow().get(&g.source).is_some_and(|p| p.extras());
+                let action = if partial {
+                    "将保留外层原包。"
+                } else {
+                    "入库后删除外层原包。"
+                };
+                body.append(&wrapped(
+                    &format!("存放到 {}。{action}", src.target().path.display()),
+                    "status",
+                ));
+            } else {
+                body.append(&wrapped("未指定存放目录时保留外层原包。", "small"));
+            }
+        } else if count == 1 {
             import_notice(&body, &groups[0].choices[..1]);
         } else if let Some(src) = &groups[0].choices[0].incoming {
             body.append(&wrapped(
@@ -703,8 +735,15 @@ impl Ui {
                 }
                 game_version.set_visible(false)
             };
+            let inner_path = prepared
+                .borrow()
+                .get(&group.source)
+                .and_then(|b| b.member(&group.choices[0]))
+                .map(Path::to_path_buf);
             let kind = txt(
-                if group.packed() {
+                if inner_path.is_some() {
+                    "内层包"
+                } else if group.packed() {
                     "压缩包"
                 } else {
                     "目录"
@@ -714,6 +753,20 @@ impl Ui {
             kind.set_valign(Align::Center);
             name_row.append(&kind);
             col.append(&name_row);
+            if let Some(path) = inner_path {
+                let chain = format!(
+                    "{}  ›  {}",
+                    group
+                        .source
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy(),
+                    path.display()
+                );
+                let item = one(&chain, "small");
+                item.set_tooltip_text(Some(&chain));
+                col.append(&item);
+            }
             let runner = gtk::DropDown::from_strings(&["Linux 原生", "Wine", "Proton"]);
             runner.set_valign(Align::Center);
             let engine = txt("", "small");
@@ -957,8 +1010,9 @@ impl Ui {
                     complain(&error, "已有导入正在进行。");
                     return;
                 }
+                let ready = prepared.take();
                 parent(b).close();
-                ui.import_selected(chosen, passwords.take());
+                ui.import_selected(chosen, passwords.take(), ready);
                 return;
             }
             if ui.finish_import(chosen, &stage) {
@@ -969,7 +1023,12 @@ impl Ui {
         });
         w.present();
     }
-    fn import_selected(self: &App, chosen: Vec<Game>, mut passwords: archive::Passwords) {
+    fn import_selected(
+        self: &App,
+        chosen: Vec<Game>,
+        mut passwords: archive::Passwords,
+        prepared: import::inner::Ready,
+    ) {
         self.busy.set(true);
         let (w, body, foot, _) = window(&self.win, "正在批量导入", 480);
         foot.set_visible(false);
@@ -987,8 +1046,10 @@ impl Ui {
         password::attach(&mut passwords, &w, true);
         glib::spawn_future_local(async move {
             let _hold = hold;
-            let res =
-                gio::spawn_blocking(move || import::expand_with(chosen, &base, passwords)).await;
+            let res = gio::spawn_blocking(move || {
+                import::expand_ready(chosen, &base, passwords, prepared)
+            })
+            .await;
             ui.busy.set(false);
             if !w.is_visible() {
                 return;

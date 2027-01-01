@@ -160,7 +160,7 @@ fn relative(raw: impl AsRef<[u8]>) -> Res<PathBuf> {
     }
     Ok(path)
 }
-fn staging(file: &Path, base: &Path, managed: bool) -> Res<Staging> {
+pub(crate) fn staging(file: &Path, base: &Path, managed: bool) -> Res<Staging> {
     if !base.is_absolute() {
         return Err("解压目录需要绝对路径。".into());
     }
@@ -219,10 +219,50 @@ impl Drop for Utf8Locale {
         }
     }
 }
+// One extraction budget covers an outer package and all selected inner
+// packages. Failed password attempts never commit a debit.
+#[derive(Clone, Copy)]
+pub(crate) struct Budget {
+    bytes: u64,
+    entries: usize,
+}
+#[test]
+fn outer_and_inner_archives_share_limits_and_failed_debits_do_not_count() {
+    let mut budget = Budget::default();
+    assert!(budget.debit(199_999, (128 << 30) - 3).is_ok());
+    assert!(budget.debit(2, 3).is_err());
+    assert!(budget.debit(1, 4).is_err());
+    assert!(budget.debit(1, 3).is_ok());
+    assert!(budget.debit(0, 1).is_err());
+    assert!(budget.debit(1, 0).is_err());
+}
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: 128 << 30,
+            entries: 200_000,
+        }
+    }
+}
+impl Budget {
+    fn debit(&mut self, entries: usize, bytes: u64) -> ReadResult<()> {
+        let entries = self
+            .entries
+            .checked_sub(entries)
+            .ok_or("压缩包累计条目超过 20 万。")?;
+        let bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or("累计解压数据超过 128 GiB 限制。")?;
+        *self = Self { entries, bytes };
+        Ok(())
+    }
+}
+
 // Runner archives have relative links. Defer creating every link until all writes
 // have finished. The game extraction path still rejects all links.
 pub fn proton(file: &Path, dir: &Path) -> Res<()> {
-    unpack(file, Some(dir), true, None)
+    unpack(file, Some(dir), true, None, &mut Budget::default())
         .map(|_| ())
         .map_err(Failure::message)
 }
@@ -231,8 +271,14 @@ fn unpack(
     dest: Option<&Path>,
     runner: bool,
     password: Option<&Secret>,
+    budget: &mut Budget,
 ) -> ReadResult<Vec<(PathBuf, bool)>> {
-    let max = if runner { 16 } else { 128 } * 1024u64 * 1024 * 1024;
+    let max = if runner { 16 << 30 } else { budget.bytes };
+    let too_large = if runner {
+        "解压数据超过 16 GiB 限制。"
+    } else {
+        "累计解压数据超过 128 GiB 限制。"
+    };
     let mut links: Vec<(PathBuf, PathBuf, bool)> = vec![];
     let mut found = vec![];
     let _locale = Utf8Locale::enter();
@@ -268,10 +314,11 @@ fn unpack(
         }
         let mut buffer = vec![0u8; 128 * 1024];
         let mut total = 0u64;
-        for _ in 0..200000 {
+        for count in 0..=budget.entries {
             let mut ent = std::ptr::null_mut();
             match archive_read_next_header(handle, &mut ent) {
                 1 => {
+                    budget.debit(count, total.max(declared))?;
                     if let Some(dir) = dest {
                         links.sort_by_key(|l| !l.2);
                         for (path, target, hard) in links {
@@ -290,6 +337,7 @@ fn unpack(
                     }
                     return Ok(found);
                 }
+                0 if count == budget.entries => return Err("压缩包累计条目超过 20 万。".into()),
                 0 if !ent.is_null() => {}
                 _ => return Err(r.error(runner)),
             }
@@ -357,7 +405,7 @@ fn unpack(
             }
             declared = declared.saturating_add(archive_entry_size(ent).max(0) as u64);
             if declared > max {
-                return Err(format!("解压数据超过 {} GiB 限制。", max >> 30).into());
+                return Err(too_large.into());
             }
             let rel: PathBuf = rel
                 .components()
@@ -390,7 +438,7 @@ fn unpack(
                 }
                 total += n as u64;
                 if total > max {
-                    return Err(format!("解压数据超过 {} GiB 限制。", max >> 30).into());
+                    return Err(too_large.into());
                 }
                 f.write_all(&buffer[..n as usize]).map_err(err)?;
             }

@@ -47,7 +47,7 @@ pub fn select(path: &Path, base: &Path, db: &Library) -> Res<Option<Root>> {
 
 // ctime also changes when the original mtime is restored after a write.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     device: u64,
     inode: u64,
     mode: u32,
@@ -67,7 +67,7 @@ impl From<&fs::Metadata> for Stamp {
         }
     }
 }
-fn stamp(path: &Path) -> Res<Stamp> {
+pub(crate) fn stamp(path: &Path) -> Res<Stamp> {
     path.symlink_metadata()
         .map(|m| Stamp::from(&m))
         .map_err(err)
@@ -126,6 +126,7 @@ pub struct Source {
     target: Root,
     original: Stamp,
     unpacked: Option<Arc<Snapshot>>,
+    preserve: bool,
 }
 impl Source {
     pub fn target(&self) -> &Root {
@@ -147,6 +148,7 @@ impl Source {
             target: target.clone(),
             original: Stamp::from(&m),
             unpacked: None,
+            preserve: false,
         }))
     }
     pub(crate) fn check(&self) -> Res<()> {
@@ -164,6 +166,9 @@ impl Source {
         self.check()?;
         self.target = target.clone();
         Ok(())
+    }
+    pub(crate) fn preserve(&mut self) {
+        self.preserve = true;
     }
     pub fn before_extract(&self, file: &Path) -> Res<()> {
         self.check()?;
@@ -424,7 +429,7 @@ impl Placement {
             stage.path = dest.clone();
             sync(&src.target.path)?;
             src.check()?;
-            if complete {
+            if complete && !src.preserve {
                 self.removals.push(Removal {
                     installed: (**before).clone(),
                     source: src,

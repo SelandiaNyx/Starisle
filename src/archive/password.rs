@@ -1,4 +1,4 @@
-use super::{Failure, ReadResult, Staging};
+use super::{Budget, Failure, ReadResult, Staging};
 use crate::model::Res;
 use std::{
     collections::HashMap,
@@ -84,20 +84,37 @@ impl Passwords {
         }
     }
     pub fn entries(&mut self, file: &Path) -> Res<Vec<(PathBuf, bool)>> {
-        self.read(file, |key| match super::unpack(file, None, false, key) {
-            Err(Failure::Seven) => super::seven::unpack(file, None, key),
-            result => result,
+        self.read(file, |key| {
+            match super::unpack(file, None, false, key, &mut Budget::default()) {
+                Err(Failure::Seven) => {
+                    super::seven::unpack(file, None, key, &mut Budget::default())
+                }
+                result => result,
+            }
         })
     }
     pub fn extract(&mut self, file: &Path, base: &Path, managed: bool) -> Res<Staging> {
+        self.extract_with_budget(file, base, managed, &mut Budget::default())
+    }
+    pub(crate) fn extract_with_budget(
+        &mut self,
+        file: &Path,
+        base: &Path,
+        managed: bool,
+        budget: &mut Budget,
+    ) -> Res<Staging> {
         let mut external = false;
         self.read(file, |key| {
             // A failed decoder may have created files before reporting an error.
             // Each attempt starts in a new directory, guarded even on cancellation.
+            let mut left = *budget;
             let mut stage = super::staging(file, base, managed)?;
             if !external {
-                match super::unpack(file, Some(&stage.path), false, key) {
-                    Ok(_) => return Ok(stage),
+                match super::unpack(file, Some(&stage.path), false, key, &mut left) {
+                    Ok(_) => {
+                        *budget = left;
+                        return Ok(stage);
+                    }
                     Err(Failure::Seven) => {
                         external = true;
                         drop(stage);
@@ -106,7 +123,9 @@ impl Passwords {
                     Err(e) => return Err(e),
                 }
             }
-            super::seven::unpack(file, Some(&stage.path), key)?;
+            left = *budget;
+            super::seven::unpack(file, Some(&stage.path), key, &mut left)?;
+            *budget = left;
             Ok(stage)
         })
     }

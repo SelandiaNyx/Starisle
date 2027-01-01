@@ -20,10 +20,10 @@ curl -fsSL https://raw.githubusercontent.com/SelandiaNyx/Starisle/main/install.s
 2. Windows 游戏默认使用 Proton。在 **运行环境** 中安装 Proton 和 umu-run，或在 **游戏设置** 中选择 Wine。Linux 原生游戏可直接启动。
 3. 选中游戏，点击 **启动游戏**。想把存档备份到另一块硬盘，可以在 **存档管理中心** 选择位置。
 
-导入时优先查找前三层的启动文件。遇到多个子目录时，同一款游戏的不同语言可以只选一个启动程序，系列合集可以[按子目录拆成多款](GUIDE.md#导入与启动)。
+导入时优先查找前三层的启动文件。遇到多个子目录，或压缩包里还有游戏压缩包时，可[选一款或拆成合集](GUIDE.md#导入与启动)。直接拖入最外层的包即可。
 
 在 **启动器设置 → [默认游戏存放目录](GUIDE.md#游戏存放目录)** 选择常用硬盘。导入时可临时换位置，批量导入还能逐款指定。**指定目录后，入库成功会移动所选游戏文件夹或删除完整导入的原包。拆分合集只选部分时保留原包。** 已入库的游戏可在 **硬盘与空间 → 一键迁移游戏** 统一搬走。
 
 ![星屿游戏库，展示不同启动方式和游戏版本](preview.png)
 
-[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [V1.5.1 发布记录](https://github.com/SelandiaNyx/Starisle/releases/tag/v1.5.1)
+[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [V1.6.0 发布记录](https://github.com/SelandiaNyx/Starisle/releases/tag/v1.6.0)

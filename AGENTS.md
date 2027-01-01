@@ -18,6 +18,8 @@
 
 查找启动程序和子目录分组见 src/import.rs，选择窗口在 src/ui/dialogs/collections.rs。每个来源优先查找三层，找到可用入口后停止深入该分支。若压缩包仅有一个顶层目录且前三层找不到启动程序，会额外检查第四层。拆分同一个压缩包时，多个条目共用一次解压和一次校验。仅在所有子游戏入库后才清理原包。package_member 用于识别子目录，不能作为删除授权。迁移时按 install_dir 确认安装根目录，存档历史仍按程序所在目录记录。回归用例见 src/tests/nested.rs。
 
+嵌套导入见 src/import/inner.rs 和 src/ui/dialogs/inner.rs。外层没有直接入口时才列出内层包，只展开一层。临时目录随预览和导入任务释放，内外层共用解压上限。只选部分、任何内层包未入库或外层有额外文件时必须保留原包。测试见 src/tests/inner.rs 和 src/tests/encrypted.rs。
+
 ## 加密压缩包
 
 密码对话框在 src/ui/dialogs/password.rs。src/archive/password.rs 的密码只在本次扫描和展开期间使用，禁止将其写入日志、命令行、游戏元数据或配置。src/archive/seven.rs 通过标准输入传密码，从标准输出读取解压数据。文件路径与写入由星屿检查。默认测试依赖 7-Zip，使用模拟数据。BCJ2 与 AES 组合可能在读取清单时触发 libarchive 的 Damaged 7-Zip archive 错误。仅对此类解码错误启用 7-Zip 复核，不允许因路径、链接、大小或写入校验失败而切换解码器。资源路径按原始字节处理，启动程序路径仍需能写入 JSON。相关回归和额外的 RAR 验证见 src/tests/encrypted.rs。

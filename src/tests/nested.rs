@@ -390,22 +390,3 @@ fn archive_wrapper_adds_one_level_only_when_no_shallower_choice_exists() {
         assert!(pack.is_file());
     }
 }
-
-#[test]
-fn archive_of_archives_explains_next_step_without_extracting() {
-    let t = Temp::make();
-    file(&t.0, "source/inside.7z");
-    let pack = t.0.join("outer.zip");
-    assert!(Command::new("bsdtar")
-        .current_dir(&t.0)
-        .arg("-acf")
-        .arg(&pack)
-        .arg("source")
-        .status()
-        .unwrap()
-        .success());
-    let dest = t.0.join("dest");
-    let msg = import::scan(&pack, &dest, &[], true).err().unwrap();
-    assert!(msg.contains("解开外层"), "{msg}");
-    assert!(pack.is_file() && !dest.exists());
-}

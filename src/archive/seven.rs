@@ -203,6 +203,7 @@ pub(super) fn unpack(
     file: &Path,
     dir: Option<&Path>,
     password: Option<&Secret>,
+    budget: &mut super::Budget,
 ) -> ReadResult<Vec<(PathBuf, bool)>> {
     let list = decoder(file, password, true, |stream| {
         let mut bytes = Vec::new();
@@ -224,6 +225,7 @@ pub(super) fn unpack(
         Ok(bytes)
     })?;
     let members = manifest(&list)?;
+    budget.debit(members.len(), members.iter().map(|m| m.size).sum())?;
     if let Some(dir) = dir {
         if password.is_none() && members.iter().any(|m| m.encrypted) {
             return Err(Failure::Password);
