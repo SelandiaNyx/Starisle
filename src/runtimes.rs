@@ -9,21 +9,102 @@ use std::{
     process::Command,
 };
 use uuid::Uuid;
+pub mod inventory;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Kind {
     Ge,
     UmuProton,
+    Dw,
+    Em,
+    Cachy,
+    Wineland,
+    Rtsp,
+    Wine,
+    Staging,
+    WineTkg,
+    WineProton,
+    Umu,
+}
+pub const ALL: [Kind; 12] = [
+    Kind::Ge,
+    Kind::UmuProton,
+    Kind::Dw,
+    Kind::Em,
+    Kind::Cachy,
+    Kind::Wineland,
+    Kind::Rtsp,
+    Kind::Wine,
+    Kind::Staging,
+    Kind::WineTkg,
+    Kind::WineProton,
+    Kind::Umu,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Family {
+    Proton,
     Wine,
     Umu,
 }
-pub const ALL: [Kind; 4] = [Kind::Ge, Kind::UmuProton, Kind::Wine, Kind::Umu];
+impl Family {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Proton => "Proton",
+            Self::Wine => "Wine",
+            Self::Umu => "umu-run",
+        }
+    }
+    pub fn entry(self) -> &'static str {
+        match self {
+            Self::Proton => "proton",
+            Self::Wine => "bin/wine",
+            Self::Umu => "umu-run",
+        }
+    }
+    pub fn configured(self, c: &Config) -> &str {
+        match self {
+            Self::Proton => &c.proton,
+            Self::Wine => &c.wine,
+            Self::Umu => &c.umu,
+        }
+    }
+    pub fn set(self, c: &mut Config, val: String) {
+        match self {
+            Self::Proton => c.proton = val,
+            Self::Wine => c.wine = val,
+            Self::Umu => c.umu = val,
+        }
+    }
+    pub fn setting(self, folder: &Path) -> PathBuf {
+        if self == Self::Proton {
+            folder.to_path_buf()
+        } else {
+            folder.join(self.entry())
+        }
+    }
+}
 impl Kind {
+    pub fn family(self) -> Family {
+        match self {
+            Self::Wine | Self::Staging | Self::WineTkg | Self::WineProton => Family::Wine,
+            Self::Umu => Family::Umu,
+            _ => Family::Proton,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Ge => "GE-Proton",
             Self::UmuProton => "UMU-Proton",
+            Self::Dw => "DW-Proton",
+            Self::Em => "Proton-EM",
+            Self::Cachy => "Proton-CachyOS",
+            Self::Wineland => "Proton-Wineland",
+            Self::Rtsp => "Proton-RTSP",
             Self::Wine => "Wine",
+            Self::Staging => "Wine-Staging",
+            Self::WineTkg => "Wine-Staging-Tkg",
+            Self::WineProton => "Wine-Proton",
             Self::Umu => "umu-run",
         }
     }
@@ -31,42 +112,20 @@ impl Kind {
         match self {
             Self::Ge => "GloriousEggroll/proton-ge-custom",
             Self::UmuProton => "Open-Wine-Components/umu-proton",
-            Self::Wine => "Kron4ek/Wine-Builds",
+            Self::Dw => "dawn-winery/dwproton-mirror",
+            Self::Em => "BananaWorks07/Proton",
+            Self::Cachy => "CachyOS/proton-cachyos",
+            Self::Wineland => "nanomatters/proton-salkim",
+            Self::Rtsp => "SpookySkeletons/proton-rtsp",
+            Self::Wine | Self::Staging | Self::WineTkg | Self::WineProton => "Kron4ek/Wine-Builds",
             Self::Umu => "Open-Wine-Components/umu-launcher",
         }
     }
     fn entry(self) -> &'static str {
-        match self {
-            Self::Wine => "bin/wine",
-            Self::Umu => "umu-run",
-            _ => "proton",
-        }
+        self.family().entry()
     }
     pub fn folder(self, base: &Path) -> PathBuf {
         base.join("runners").join(self.name())
-    }
-    pub fn setting(self, folder: &Path) -> String {
-        match self {
-            Self::Umu | Self::Wine => folder.join(self.entry()),
-            _ => folder.to_owned(),
-        }
-        .to_string_lossy()
-        .into_owned()
-    }
-    pub fn configured(self, c: &Config) -> &str {
-        match self {
-            Self::Wine => &c.wine,
-            Self::Umu => &c.umu,
-            _ => &c.proton,
-        }
-    }
-    pub fn activate(self, c: &mut Config, path: &Path) {
-        let val = self.setting(path);
-        match self {
-            Self::Wine => c.wine = val,
-            Self::Umu => c.umu = val,
-            _ => c.proton = val,
-        }
     }
     pub fn installed(self, root: &Path) -> Vec<PathBuf> {
         let mut paths: Vec<_> = fs::read_dir(self.folder(root))
@@ -87,22 +146,44 @@ impl Kind {
     }
     fn valid(self, p: &Path) -> bool {
         let entry = p.join(self.entry());
-        launch::executable(&entry) && entry.canonicalize().is_ok_and(|e| e.starts_with(p))
+        launch::executable(&entry)
+            && p.canonicalize()
+                .is_ok_and(|dir| entry.canonicalize().is_ok_and(|e| e.starts_with(dir)))
     }
-    pub fn check(self) -> Res<Release> {
+    // One request per upstream, even for the four Wine build variants.
+    pub fn fetch(self) -> Res<Vec<Response>> {
         if !cfg!(target_arch = "x86_64") {
-            return Err("此目录目前只提供 x86-64 运行环境。".into());
+            return Err("当前仅提供 x86-64 运行环境。".into());
         }
         let url = format!(
-            "https://api.github.com/repos/{}/releases/latest",
+            "https://api.github.com/repos/{}/releases?per_page=30",
             self.repo()
         );
-        let raw = request(&url, 4 * 1024 * 1024, None)?;
-        self.parse(&raw)
+        let raw = request(&url, 8 * 1024 * 1024, None)?;
+        serde_json::from_slice(&raw).map_err(err)
     }
+    pub fn releases(self, docs: &[Response]) -> Res<Vec<Release>> {
+        let mut out = Vec::new();
+        let mut reason = "未找到可验证的 x86-64 发布包。".to_string();
+        for doc in docs.iter().filter(|d| !d.draft && !d.prerelease) {
+            match self.parse_release(doc) {
+                Ok(release) => out.push(release),
+                Err(e) if e.contains("校验") || e.contains("SHA-256") => reason = e,
+                Err(_) => {}
+            }
+        }
+        if out.is_empty() {
+            Err(reason)
+        } else {
+            Ok(out)
+        }
+    }
+    #[cfg(test)]
     fn parse(self, raw: &[u8]) -> Res<Release> {
-        let doc: Response = serde_json::from_slice(raw).map_err(err)?;
-        let tag = doc.tag_name;
+        self.parse_release(&serde_json::from_slice(raw).map_err(err)?)
+    }
+    fn parse_release(self, doc: &Response) -> Res<Release> {
+        let tag = &doc.tag_name;
         if tag.len() > 96
             || !tag.starts_with(|c: char| c.is_ascii_alphanumeric())
             || !tag
@@ -111,35 +192,51 @@ impl Kind {
         {
             return Err("版本标签无效。".into());
         }
-        let name = match self {
-            Self::Wine => format!("wine-{tag}-amd64.tar.xz"),
-            Self::Umu => format!("umu-launcher-{tag}-zipapp.tar"),
-            _ => format!("{tag}-x86_64.tar.gz"),
+        let label = match self {
+            Self::Wine if !tag.starts_with("proton-") => format!("wine-{tag}"),
+            Self::Staging if !tag.starts_with("proton-") => format!("wine-{tag}-staging"),
+            Self::WineTkg if !tag.starts_with("proton-") => format!("wine-{tag}-staging-tkg"),
+            Self::WineProton if tag.starts_with("proton-") => format!("wine-{tag}"),
+            Self::Umu => format!("umu-{tag}"),
+            Self::Cachy if tag.starts_with("cachyos-") => format!("proton-{tag}"),
+            Self::Wineland if tag.starts_with("wineland-") => format!("proton-{tag}"),
+            Self::Em if tag.starts_with("EM-") => format!("proton-{tag}"),
+            Self::Dw if tag.starts_with("dwproton-") => tag.clone(),
+            Self::Rtsp if tag.starts_with("proton-rtsp-") => tag.clone(),
+            Self::UmuProton if tag.starts_with("UMU-Proton-") => tag.clone(),
+            Self::Ge if tag.starts_with("GE-Proton") => tag.clone(),
+            _ => return Err("不属于此分支。".into()),
         };
-        let a = doc
-            .assets
-            .into_iter()
-            .find(|a| a.name == name)
+        let names = match self {
+            Self::Wine | Self::Staging | Self::WineTkg | Self::WineProton => {
+                vec![format!("{label}-amd64.tar.xz")]
+            }
+            Self::Umu => vec![format!("umu-launcher-{tag}-zipapp.tar")],
+            Self::Dw | Self::Cachy | Self::Wineland => {
+                vec![format!("{label}-x86_64.tar.xz"), format!("{label}.tar.xz")]
+            }
+            Self::Em => vec![format!("{label}.tar.xz")],
+            _ => vec![format!("{label}-x86_64.tar.gz"), format!("{label}.tar.gz")],
+        };
+        let a = names
+            .iter()
+            .find_map(|name| doc.assets.iter().find(|a| &a.name == name))
             .ok_or("发布页暂无适用的 x86-64 包。")?;
         let url = format!(
-            "https://github.com/{}/releases/download/{tag}/{name}",
-            self.repo()
+            "https://github.com/{}/releases/download/{tag}/{}",
+            self.repo(),
+            a.name
         );
         if url != a.browser_download_url || a.size == 0 || a.size > 2 * 1024 * 1024 * 1024 {
-            return Err("下载地址或包大小异常。".into());
+            return Err("下载地址或大小校验失败。".into());
         }
         let hash = a
             .digest
             .as_deref()
             .and_then(|s| s.strip_prefix("sha256:"))
             .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
-            .ok_or("缺少 SHA-256，已停止下载。")?
+            .ok_or("缺少 SHA-256，无法安全安装。")?
             .to_ascii_lowercase();
-        let label = match self {
-            Self::Wine => format!("wine-{tag}"),
-            Self::Umu => format!("umu-{tag}"),
-            _ => tag,
-        };
         Ok(Release {
             kind: self,
             label,
@@ -150,7 +247,11 @@ impl Kind {
     }
 }
 #[derive(Deserialize)]
-struct Response {
+pub struct Response {
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     tag_name: String,
     assets: Vec<Asset>,
 }
@@ -374,8 +475,12 @@ mod tests {
             assert!(r.unpack(&base, &file).is_err());
             assert_eq!(kind.installed(&temp.0), vec![path.clone()]);
             let mut cfg = Config::default();
-            kind.activate(&mut cfg, &path);
-            assert_eq!(kind.configured(&cfg), kind.setting(&path));
+            kind.family()
+                .set(&mut cfg, kind.family().setting(&path).display().to_string());
+            assert_eq!(
+                Path::new(kind.family().configured(&cfg)),
+                kind.family().setting(&path)
+            );
         }
     }
     #[test]
@@ -385,12 +490,45 @@ mod tests {
             .into_iter()
             .find(|k| k.name() == std::env::var("STARISLE_TEST_KIND").unwrap_or_default())
             .unwrap();
-        let r = kind.check().unwrap();
+        let r = kind.releases(&kind.fetch().unwrap()).unwrap().remove(0);
         let temp = Stage(std::env::temp_dir().join(format!("runner-test-{}", Uuid::new_v4())));
         let path = r
             .install(&temp.0, &r.progress_dir(&temp.0), &AtomicBool::new(false))
             .unwrap();
         assert!(kind.installed(&temp.0).contains(&path));
         println!("Verified {}", r.label);
+    }
+    #[test]
+    fn catalogue_uses_exact_target_and_preserves_history() {
+        let k = Kind::Cachy;
+        let docs=["cachyos-11.0-test","cachyos-11.0","cachyos-10.0"]
+            .iter().map(|tag|{
+            let assets=["x86_64_v3", "arm64", "x86_64-llvm", "x86_64"].map(|arch|{
+                let name=format!("proton-{tag}-{arch}.tar.xz");
+                let url=format!("https://github.com/{}/releases/download/{tag}/{name}",k.repo());
+                serde_json::json!({"name":name,"size":240,"digest":format!("sha256:{}","a".repeat(64)),"browser_download_url":url})
+            });
+            serde_json::from_value(serde_json::json!({"tag_name":tag,"assets":assets,"prerelease":tag.ends_with("-test")})).unwrap()
+        }).collect::<Vec<Response>>();
+        let builds = k.releases(&docs).unwrap();
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].label, "proton-cachyos-11.0");
+        assert!(builds[0].url.ends_with("-x86_64.tar.xz"));
+        assert_eq!(builds[1].label, "proton-cachyos-10.0");
+        assert!(Kind::Wineland.releases(&docs).is_err());
+    }
+    #[test]
+    #[ignore = "set STARISLE_TEST_METADATA to a directory of downloaded release lists"]
+    fn catalogue_with_release_lists() {
+        let base = PathBuf::from(std::env::var_os("STARISLE_TEST_METADATA").unwrap());
+        for k in ALL {
+            let path = base.join(format!("{}.json", k.repo().replace('/', "--")));
+            let docs: Vec<Response> = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let list = k.releases(&docs).unwrap_or_else(|e| panic!("{k:?} {e}"));
+            println!("{}: {} versions, {}", k.name(), list.len(), list[0].label);
+            assert!(list
+                .iter()
+                .all(|r| r.kind == k && !r.url.contains("arm64") && !r.url.contains("aarch64")));
+        }
     }
 }

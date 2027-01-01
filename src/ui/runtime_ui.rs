@@ -1,229 +1,961 @@
+//! All jobs belong to the application. Rebuilding a page only drops the
+//! transient views of a job. In particular no window or widget owns a download.
 use super::*;
-use crate::runtimes::{Release, ALL};
-use dialogs::{parent, window};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use crate::runtimes::{
+    inventory::{self, Choice, Local},
+    Family, Kind, Release, ALL,
 };
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+pub(super) const PAGE: usize = 8;
 
-fn installed(ui: &App, rows: &Row) {
-    clear(rows);
-    let db = ui.lib.borrow();
-    let mut count = 0;
-    for kind in ALL {
-        for path in kind.installed(&ui.root) {
-            count += 1;
-            let item = h(12);
-            let current = kind.setting(&path) == kind.configured(&db.config);
-            let label = one(
-                &path.file_name().unwrap_or_default().to_string_lossy(),
-                if current { "kicker" } else { "h3" },
-            );
-            label.set_tooltip_text(Some(&path.to_string_lossy()));
-            item.append(&label);
-            let choose = btn(
-                "",
-                if current {
-                    "当前默认"
-                } else {
-                    "设为默认"
-                },
-                "",
-                0,
-            );
-            choose.set_sensitive(!current);
-            let app = ui.clone();
-            let list = rows.downgrade();
-            choose.connect_clicked(move |_| {
-                if app.update(|db| kind.activate(&mut db.config, &path)) {
-                    if let Some(rows) = list.upgrade() {
-                        installed(&app, &rows)
-                    }
-                    app.notify("已设为默认运行环境，单款游戏的指定版本优先。");
-                }
-            });
-            item.append(&choose);
-            rows.append(&item)
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    #[default]
+    Catalogue,
+    Installed,
+    Tasks,
+}
+enum Job {
+    Check,
+    Download {
+        release: Release,
+        folder: PathBuf,
+        stop: Arc<AtomicBool>,
+    },
+}
+impl Job {
+    fn percent(&self) -> Option<u64> {
+        if let Job::Download {
+            release, folder, ..
+        } = self
+        {
+            let n = folder
+                .join("download")
+                .metadata()
+                .map(|f| f.len())
+                .unwrap_or(0);
+            Some(
+                n.saturating_mul(100)
+                    .checked_div(release.bytes)
+                    .unwrap_or(0)
+                    .min(100),
+            )
+        } else {
+            None
         }
-    }
-    if count == 0 {
-        rows.append(&wrapped(
-            "这里会列出由星屿安装的版本。系统和其他启动器的安装保持原状。",
-            "small",
-        ))
     }
 }
-
-impl Ui {
-    pub(super) fn runtime_center(self: &App) {
-        let (w, body, foot, _) = window(&self.win, "运行环境", 654);
-        body.append(&wrapped("使用 Proton 还需要 umu-run。安装后可在下方设为默认，单款游戏的设置优先。关闭此窗口会取消未完成的下载。","muted"));
-        let installed_list = v(6);
-        let check = btn("history", "检查全部更新", "primary", 2);
-        let mut checks = vec![];
-        for kind in ALL {
-            let row = area(H, 0, "card");
-            let inside = h(10);
-            margins(&inside, 14, 10);
-            inside.set_hexpand(true);
-            let info = v(4);
-            info.set_hexpand(true);
-            let heading = h(12);
-            heading.append(&txt(kind.name(), "h2"));
-            heading.append(&txt(kind.repo(), "small"));
-            let status = wrapped("尚未检查", "muted");
-            info.append(&heading);
-            info.append(&status);
-            inside.append(&info);
-            let action = Button::with_label("检查更新");
-            action.set_valign(Align::Center);
-            inside.append(&action);
-            row.append(&inside);
-            body.append(&row);
-            let latest = Rc::new(RefCell::new(None::<Release>));
-            let ui = self.clone();
-            let rows = installed_list.clone();
-            let state = latest.clone();
-            let check_one = check.downgrade();
-            let in_progress = Rc::new(Cell::new(false));
-            let handle = in_progress.clone();
-            let stop = Arc::new(AtomicBool::new(false));
-            let cancel = stop.clone();
-            w.connect_close_request(move |_| {
-                cancel.store(true, Ordering::Relaxed);
-                glib::Propagation::Proceed
-            });
-            action.connect_clicked(move |b| {
-                if handle.replace(true) {
-                    stop.store(true, Ordering::Relaxed);
-                    b.set_sensitive(false);
-                    return;
-                }
-                stop.store(false, Ordering::Relaxed);
-                let stop = stop.clone();
-                let busy = handle.clone();
-                let app = ui.clone();
-                let root = app.root.clone();
-                let rows = rows.clone();
-                let latest = latest.clone();
-                let status = status.clone();
-                let b = b.clone();
-                b.set_sensitive(false);
-                status.remove_css_class("error");
-                status.remove_css_class("status");
-                let release = latest.take();
-                let all = check_one.clone();
-                let hold = ui.win.application().unwrap().hold();
-                glib::spawn_future_local(async move {
-                    let _hold = hold;
-                    let result = if let Some(r) = release {
-                        status.set_text("正在下载…");
-                        b.set_label("取消下载");
-                        b.set_sensitive(true);
-                        let button = b.clone();
-                        let path = r.progress_dir(&root);
-                        let file = path.join("download");
-                        let size = r.bytes;
-                        let label = status.clone();
-                        let timer =
-                            glib::timeout_add_local(Duration::from_millis(350), move || {
-                                if let Ok(meta) = file.metadata() {
-                                    if meta.len() == size {
-                                        button.set_sensitive(false);
-                                        button.set_label("安装中");
-                                        label.set_text("正在校验并解压…")
-                                    } else {
-                                        label.set_text(&format!(
-                                            "正在下载    {:.1}%    ·    {:.1} MiB",
-                                            100. * meta.len() as f64 / size as f64,
-                                            meta.len() as f64 / 1048576.
-                                        ))
-                                    }
-                                }
-                                glib::ControlFlow::Continue
-                            });
-                        let label = r.label.clone();
-                        let outcome =
-                            gio::spawn_blocking(move || r.install(&root, &path, &stop)).await;
-                        timer.remove();
-                        outcome
-                            .unwrap_or_else(|_| Err("安装任务已中止。".into()))
-                            .map(|_| {
-                                installed(&app, &rows);
-                                status.set_text(&format!("{label} 已安装，可在下方设为默认。"));
-                                status.add_css_class("status");
-                                app.notify(&format!("已安装 {label}"))
-                            })
-                    } else {
-                        status.set_text("正在读取发布信息…");
-                        gio::spawn_blocking(move || kind.check())
-                            .await
-                            .unwrap_or_else(|_| Err("查询意外中止。".into()))
-                            .map(|release| {
-                                let have = kind
-                                    .installed(&root)
-                                    .contains(&kind.folder(&root).join(&release.label));
-                                let note = if have {
-                                    format!("{} 已安装", release.label)
-                                } else {
-                                    let text = format!(
-                                        "{}   ·   {:.1} MiB   ·   SHA-256",
-                                        release.label,
-                                        release.bytes as f64 / 1048576.
-                                    );
-                                    latest.replace(Some(release));
-                                    text
-                                };
-                                status.set_text(&note);
-                                status.add_css_class("status")
-                            })
-                    };
-                    if let Err(e) = result {
-                        status.add_css_class("error");
-                        status.set_text(&e)
-                    }
-                    if latest.borrow().is_some() {
-                        b.set_label("下载安装");
-                        b.add_css_class("chosen")
-                    } else {
-                        b.set_label("检查更新");
-                        b.remove_css_class("chosen")
-                    }
-                    busy.set(false);
-                    b.set_sensitive(true);
-                    if let Some(check) = all.upgrade() {
-                        check.set_sensitive(true)
-                    }
-                });
-            });
-            checks.push((action, state, in_progress));
-        }
-        body.append(&txt("星屿已安装", "h2"));
-        installed(self, &installed_list);
-        body.append(&installed_list);
-        let folder = self.root.join("runners");
-        let path = wrapped(&folder.display().to_string(), "small");
-        path.set_selectable(true);
-        body.append(&path);
-        check.connect_clicked(move |b| {
-            // Bulk checks must never activate a button now offering a download.
-            let mut n = 0;
-            for (action, latest, busy) in &checks {
-                if !busy.get() {
-                    latest.take();
-                    action.emit_clicked();
-                    n += 1;
+#[derive(Default)]
+struct Channel {
+    versions: Vec<Release>,
+    selected: usize,
+    job: Option<Job>,
+    result: Option<Res<String>>,
+}
+impl Channel {
+    fn selection(&self) -> Option<&Release> {
+        self.versions.get(self.selected)
+    }
+}
+#[derive(Default)]
+pub(super) struct Hub {
+    pub(super) live: RefCell<HashMap<String, Choice>>,
+    tracks: RefCell<HashMap<Kind, Channel>>,
+    section: Cell<Section>,
+    refresh_scheduled: Cell<bool>,
+    expanded: RefCell<Option<PathBuf>>,
+    removing: RefCell<Option<PathBuf>>,
+    meters: RefCell<HashMap<Kind, (gtk::ProgressBar, Label, Button)>>,
+    badge: RefCell<Option<glib::WeakRef<Label>>>,
+}
+impl Hub {
+    pub(super) fn detach(&self) {
+        self.meters.borrow_mut().clear()
+    }
+    pub(super) fn downloading(&self) -> bool {
+        self.tracks
+            .borrow()
+            .values()
+            .any(|c| matches!(c.job, Some(Job::Download { .. })))
+    }
+    fn tick(&self) {
+        let tracks = self.tracks.borrow();
+        let pending = tracks.values().filter(|c| c.job.is_some()).count();
+        let mut downloads = 0;
+        let mut sum = 0;
+        for (kind, channel) in tracks.iter() {
+            let Some(job) = &channel.job else { continue };
+            let Some(percent) = job.percent() else {
+                continue;
+            };
+            downloads += 1;
+            sum += percent;
+            if let Some((meter, caption, button)) = self.meters.borrow().get(kind) {
+                meter.set_fraction(percent as f64 / 100.);
+                if percent >= 100 {
+                    caption.set_text("校验与解压");
+                    button.set_sensitive(false)
+                } else if !button.is_sensitive() {
+                    caption.set_text("正在取消")
+                } else {
+                    caption.set_text(&format!("{percent}%"))
                 }
             }
-            if n > 0 {
-                b.set_sensitive(false)
+        }
+        if let Some(b) = self.badge.borrow().as_ref().and_then(|p| p.upgrade()) {
+            b.set_visible(pending > 0);
+            if let Some(average) = sum.checked_div(downloads) {
+                b.set_text(&format!("{average}%"));
+                b.set_tooltip_text(Some(&format!("{downloads} 项下载或安装任务")))
+            } else {
+                b.set_text(&format!("{pending}"));
+                b.set_tooltip_text(Some("检查更新中"))
+            }
+        }
+    }
+}
+fn size(bytes: u64) -> String {
+    format!("{:.1} MiB", bytes as f64 / 1048576.)
+}
+fn stamp(name: &str, family: Family) -> Label {
+    let label = txt(name, "runtime-mark");
+    label.set_xalign(0.5);
+    label.set_valign(Align::Center);
+    label.set_size_request(42, 42);
+    label.add_css_class(match family {
+        Family::Proton => "proton-mark",
+        Family::Wine => "wine-mark",
+        Family::Umu => "umu-mark",
+    });
+    label
+}
+fn mark(k: Kind) -> Label {
+    let name = match k {
+        Kind::Ge => "GE",
+        Kind::UmuProton => "UM",
+        Kind::Dw => "DW",
+        Kind::Em => "EM",
+        Kind::Cachy => "CA",
+        Kind::Wineland => "WL",
+        Kind::Rtsp => "RT",
+        Kind::Wine => "W",
+        Kind::Staging => "ST",
+        Kind::WineTkg => "TK",
+        Kind::WineProton => "WP",
+        Kind::Umu => "U",
+    };
+    stamp(name, k.family())
+}
+fn line() -> (Row, Row) {
+    let card = area(V, 0, "runtime-line");
+    let row = h(12);
+    margins(&row, 15, 12);
+    card.append(&row);
+    card.set_margin_bottom(8);
+    (card, row)
+}
+fn action(text: &str, style: &str) -> Button {
+    let b = btn("", text, style, 0);
+    b.set_valign(Align::Center);
+    b
+}
+fn heading(name: &str, detail: &str) -> Row {
+    let col = v(4);
+    col.set_hexpand(true);
+    col.set_valign(Align::Center);
+    let title = one(name, "h3");
+    title.set_tooltip_text(Some(name));
+    col.append(&title);
+    let note = one(detail, "small");
+    note.set_tooltip_text(Some(detail));
+    col.append(&note);
+    col
+}
+// The selected version fits a narrow game-library window. The opened
+// list needs room for complete build identifiers and installation hints.
+fn version_factory(list: bool) -> gtk::SignalListItemFactory {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let label = txt("", "");
+        if !list {
+            label.set_width_chars(22);
+            label.set_max_width_chars(24);
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        }
+        item.downcast_ref::<gtk::ListItem>()
+            .unwrap()
+            .set_child(Some(&label))
+    });
+    factory.connect_bind(move |_, item| {
+        let li = item.downcast_ref::<gtk::ListItem>().unwrap();
+        let data = li.item().and_downcast::<gtk::StringObject>().unwrap();
+        let label = li.child().and_downcast::<Label>().unwrap();
+        let text = data.string();
+        let value = if list {
+            &text[..]
+        } else {
+            text.split("  ·  ").next().unwrap_or_default()
+        };
+        label.set_text(value);
+    });
+    factory
+}
+impl Ui {
+    pub(super) fn runtime_nav(self: &App) -> Button {
+        let b = Button::new();
+        b.add_css_class("nav");
+        let active = self.tab.get() == PAGE;
+        if active {
+            b.add_css_class("selected")
+        }
+        let row = h(12);
+        row.append(&icon("rocket", 19, if active { 1 } else { 0 }));
+        row.append(&txt("运行环境", ""));
+        row.append(&space());
+        let badge = txt("", "runtime-count");
+        badge.set_valign(Align::Center);
+        self.runtimes.badge.replace(Some(badge.downgrade()));
+        row.append(&badge);
+        b.set_child(Some(&row));
+        self.runtimes.tick();
+        let app = self.clone();
+        b.connect_clicked(move |_| app.open_runtimes());
+        b
+    }
+    pub(super) fn open_runtimes(self: &App) {
+        self.runtimes.removing.take();
+        self.tab.set(PAGE);
+        self.search.set_text("");
+        self.reset()
+    }
+    fn runtime_changed(self: &App) {
+        if self.tab.get() == PAGE {
+            self.render()
+        } else {
+            self.runtimes.tick()
+        }
+    }
+    // Coalesce bursts of network results. Keep the user's version picker
+    // open when an unrelated branch finishes checking or downloading.
+    fn runtime_finished(self: &App) {
+        self.runtimes.tick();
+        if self.tab.get() != PAGE || self.runtimes.refresh_scheduled.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local(Duration::from_millis(180), move || {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if ui.tab.get() == PAGE
+                && gtk::prelude::RootExt::focus(&ui.win)
+                    .is_some_and(|widget| widget.ancestor(gtk::Popover::static_type()).is_some())
+            {
+                return glib::ControlFlow::Continue;
+            }
+            ui.runtimes.refresh_scheduled.set(false);
+            ui.runtime_changed();
+            glib::ControlFlow::Break
+        });
+    }
+    fn select_runtime_section(self: &App, s: Section) {
+        self.runtimes.section.set(s);
+        self.runtimes.expanded.take();
+        self.runtimes.removing.take();
+        self.search.set_text("");
+        self.reset()
+    }
+    fn check_updates(self: &App, only: Option<Kind>) {
+        let mut work: HashMap<&'static str, Vec<Kind>> = HashMap::new();
+        {
+            let mut tracks = self.runtimes.tracks.borrow_mut();
+            for k in ALL {
+                if only.is_some_and(|one| one != k) {
+                    continue;
+                }
+                let c = tracks.entry(k).or_default();
+                if c.job.is_some() {
+                    continue;
+                }
+                c.result = None;
+                c.job = Some(Job::Check);
+                work.entry(k.repo()).or_default().push(k);
+            }
+        }
+        self.runtime_changed();
+        for group in work.into_values() {
+            let ui = self.clone();
+            let kind = group[0];
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || kind.fetch())
+                    .await
+                    .unwrap_or_else(|_| Err("检查任务已中止".into()));
+                {
+                    let mut tracks = ui.runtimes.tracks.borrow_mut();
+                    for kind in group {
+                        let c = tracks.entry(kind).or_default();
+                        c.job = None;
+                        match result
+                            .as_ref()
+                            .map_err(Clone::clone)
+                            .and_then(|docs| kind.releases(docs))
+                        {
+                            Ok(records) => {
+                                let was = c
+                                    .selection()
+                                    .filter(|_| c.selected != 0)
+                                    .map(|r| r.label.clone());
+                                c.selected = was
+                                    .and_then(|last| records.iter().position(|r| r.label == last))
+                                    .unwrap_or(0);
+                                c.result =
+                                    Some(Ok(format!("已检查 · 可选 {} 个版本", records.len())));
+                                c.versions = records
+                            }
+                            Err(e) => c.result = Some(Err(e)),
+                        }
+                    }
+                }
+                ui.runtime_finished()
+            });
+        }
+    }
+    fn download(self: &App, kind: Kind) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let root = self.root.clone();
+        let (release, folder) = {
+            let mut tracks = self.runtimes.tracks.borrow_mut();
+            let c = tracks.entry(kind).or_default();
+            if c.job.is_some() {
+                return;
+            }
+            let Some(r) = c.selection().cloned() else {
+                return;
+            };
+            if kind.folder(&root).join(&r.label).exists() {
+                self.notify("此版本目录已存在，未重复安装。");
+                return;
+            }
+            let path = r.progress_dir(&root);
+            c.job = Some(Job::Download {
+                release: r.clone(),
+                folder: path.clone(),
+                stop: stop.clone(),
+            });
+            c.result = None;
+            (r, path)
+        };
+        self.runtime_changed();
+        let ui = self.clone();
+        let weak = Rc::downgrade(self);
+        let timer = glib::timeout_add_local(Duration::from_millis(350), move || {
+            if let Some(app) = weak.upgrade() {
+                app.runtimes.tick();
+                glib::ControlFlow::Continue
+            } else {
+                glib::ControlFlow::Break
             }
         });
-        let close = btn("", "关闭", "", 0);
-        close.connect_clicked(|b| parent(b).close());
-        foot.append(&check);
-        foot.append(&space());
-        foot.append(&close);
-        w.present()
+        let hold = self.win.application().unwrap().hold();
+        glib::spawn_future_local(async move {
+            let _hold = hold;
+            let label = release.label.clone();
+            let res = gio::spawn_blocking(move || release.install(&root, &folder, &stop))
+                .await
+                .unwrap_or_else(|_| Err("安装任务异常结束。".into()));
+            timer.remove();
+            let result = res.map(|_| format!("已安装 {label}"));
+            let msg = match &result {
+                Ok(s) => s.clone(),
+                Err(s) => format!(
+                    "{} · {}",
+                    kind.name(),
+                    s.chars().take(74).collect::<String>()
+                ),
+            };
+            {
+                let mut tracks = ui.runtimes.tracks.borrow_mut();
+                let c = tracks.entry(kind).or_default();
+                c.job = None;
+                c.result = Some(result);
+            }
+            ui.runtime_finished();
+            ui.notify(&msg)
+        });
     }
+    fn default_button(self: &App, item: &Local, defaults: &Choice) -> Button {
+        let active = item.is_default(defaults);
+        let b = action(
+            if active {
+                "当前默认"
+            } else {
+                "设为默认"
+            },
+            if active { "runtime-default" } else { "" },
+        );
+        b.set_sensitive(!active);
+        let ui = self.clone();
+        let item = item.clone();
+        b.connect_clicked(move |_| {
+            let bin = if item.family == Family::Proton {
+                item.path.join("proton")
+            } else {
+                item.path.clone()
+            };
+            if !launch::executable(&bin) {
+                ui.notify("运行器不可用，请刷新本机列表。");
+                return;
+            }
+            if ui.update(|db| {
+                item.family
+                    .set(&mut db.config, item.path.to_string_lossy().into_owned())
+            }) {
+                ui.render();
+                ui.notify(&format!(
+                    "{} 已设为默认，单独指定版本的游戏保持原设置。",
+                    item.label
+                ))
+            }
+        });
+        b
+    }
+    fn download_progress(self: &App, row: &Row, k: Kind, job: &Job) {
+        let Job::Download { release, stop, .. } = job else {
+            return;
+        };
+        let meter = gtk::ProgressBar::new();
+        meter.set_width_request(118);
+        meter.set_valign(Align::Center);
+        meter.add_css_class("runtime-progress");
+        meter.set_tooltip_text(Some(&format!(
+            "{} · {}",
+            release.label,
+            size(release.bytes)
+        )));
+        let percent = txt("0%", "status");
+        percent.set_width_chars(8);
+        percent.set_xalign(0.5);
+        let b = action("取消", "");
+        b.set_sensitive(!stop.load(Ordering::Relaxed));
+        let stop = stop.clone();
+        b.connect_clicked(move |button| {
+            stop.store(true, Ordering::Relaxed);
+            button.set_sensitive(false)
+        });
+        row.append(&meter);
+        row.append(&percent);
+        row.append(&b);
+        self.runtimes
+            .meters
+            .borrow_mut()
+            .insert(k, (meter, percent, b));
+    }
+    fn channel_row(self: &App, k: Kind, local: &[Local], defaults: &Choice, tasks: bool) {
+        let tracks = self.runtimes.tracks.borrow();
+        let empty = Channel::default();
+        let c = tracks.get(&k).unwrap_or(&empty);
+        let (card, row) = line();
+        row.append(&mark(k));
+        let subtitle = match &c.job {
+            Some(Job::Check) => "正在检查发布记录…".to_string(),
+            Some(Job::Download { release, .. }) => {
+                format!("{}  ·  {}", release.label, size(release.bytes))
+            }
+            None if tasks => c
+                .result
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .cloned()
+                .unwrap_or_else(|| "任务未完成".into()),
+            None => match c.selection() {
+                Some(r) => format!(
+                    "{}    ·    {}",
+                    k.repo().split('/').next().unwrap_or(""),
+                    size(r.bytes)
+                ),
+                None => k.repo().to_string(),
+            },
+        };
+        let head = heading(k.name(), &subtitle);
+        if !tasks && c.job.is_none() && c.result.as_ref().is_some_and(Result::is_ok) {
+            let known = c
+                .versions
+                .iter()
+                .position(|r| local.iter().any(|x| x.same_release(k, &r.label)));
+            if let Some(pos) = known {
+                let marker = txt(
+                    if pos == 0 {
+                        "已装最新"
+                    } else {
+                        "有新版本"
+                    },
+                    if pos == 0 { "small" } else { "status" },
+                );
+                marker.set_tooltip_text(Some(&format!(
+                    "本机 {}\n上游 {}",
+                    c.versions[pos].label, c.versions[0].label
+                )));
+                let title_row = h(7);
+                let title = txt(k.name(), "h3");
+                title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+                title.set_max_width_chars(17);
+                title_row.append(&title);
+                title_row.append(&marker);
+                if let Some(first) = head.first_child() {
+                    head.remove(&first)
+                }
+                head.prepend(&title_row);
+            }
+        }
+        head.set_tooltip_text(Some(k.repo()));
+        row.append(&head);
+        match &c.job {
+            Some(Job::Check) => {
+                let spinner = gtk::Spinner::new();
+                spinner.start();
+                row.append(&spinner);
+                row.append(&txt("检查中", "small"))
+            }
+            Some(job) => self.download_progress(&row, k, job),
+            None => {
+                let ui = self.clone();
+                let check = action(
+                    if c.result.as_ref().is_some_and(Result::is_err) {
+                        "重新检查"
+                    } else {
+                        "检查更新"
+                    },
+                    "",
+                );
+                check.connect_clicked(move |_| ui.check_updates(Some(k)));
+                if let Some(release) = c.selection() {
+                    let matching = local
+                        .iter()
+                        .find(|x| x.owned == Some(k) && x.label == release.label);
+                    let external = local
+                        .iter()
+                        .any(|x| x.owned.is_none() && x.same_release(k, &release.label));
+                    if !tasks {
+                        let labels = c
+                            .versions
+                            .iter()
+                            .enumerate()
+                            .map(|(n, r)| {
+                                let note = if local.iter().any(|x| x.same_release(k, &r.label)) {
+                                    "  ·  已安装"
+                                } else if n == 0 {
+                                    "  ·  最新"
+                                } else {
+                                    ""
+                                };
+                                format!("{}{note}", r.label)
+                            })
+                            .collect::<Vec<_>>();
+                        let dd = gtk::DropDown::from_strings(
+                            &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                        );
+                        dd.set_valign(Align::Center);
+                        dd.set_selected(c.selected as u32);
+                        dd.set_tooltip_text(Some(&format!(
+                            "选择版本 · {}\n{}",
+                            release.label,
+                            k.repo()
+                        )));
+                        dd.set_factory(Some(&version_factory(false)));
+                        dd.set_list_factory(Some(&version_factory(true)));
+                        let ui = self.clone();
+                        dd.connect_selected_notify(move |d| {
+                            let n = d.selected() as usize;
+                            {
+                                let mut tracks = ui.runtimes.tracks.borrow_mut();
+                                let c = tracks.entry(k).or_default();
+                                if n >= c.versions.len() || n == c.selected {
+                                    return;
+                                }
+                                c.selected = n;
+                            }
+                            let app = ui.clone();
+                            glib::idle_add_local_once(move || app.runtime_changed());
+                        });
+                        row.append(&dd)
+                    }
+                    if let Some(item) = matching {
+                        row.append(&self.default_button(item, defaults));
+                    } else if tasks && c.result.as_ref().is_some_and(Result::is_ok) {
+                        let go = action("查看版本", "");
+                        let app = self.clone();
+                        go.connect_clicked(move |_| {
+                            app.select_runtime_section(Section::Catalogue);
+                            app.search.set_text(k.name())
+                        });
+                        row.append(&go);
+                    } else {
+                        let install = action(
+                            if external {
+                                "另装一份"
+                            } else {
+                                "下载安装"
+                            },
+                            "chosen",
+                        );
+                        if external {
+                            install.set_tooltip_text(Some(
+                                "其他软件已有同名版本。此操作会在星屿目录单独安装。",
+                            ))
+                        }
+                        let app = self.clone();
+                        install.connect_clicked(move |_| app.download(k));
+                        row.append(&install);
+                    }
+                    let repeat = tool("history", "重新检查此分支", 0);
+                    repeat.set_valign(Align::Center);
+                    let app = self.clone();
+                    repeat.connect_clicked(move |_| app.check_updates(Some(k)));
+                    row.append(&repeat);
+                } else {
+                    row.append(&check)
+                }
+                if let Some(Err(e)) = &c.result {
+                    let msg = wrapped(
+                        e,
+                        if e.contains("取消") {
+                            "muted"
+                        } else {
+                            "error"
+                        },
+                    );
+                    msg.set_margin_start(70);
+                    msg.set_margin_bottom(10);
+                    msg.set_margin_end(14);
+                    card.append(&msg)
+                }
+            }
+        }
+        self.body.append(&card);
+    }
+    fn local_row(self: &App, db: &Library, item: &Local, defaults: &Choice) {
+        let (card, row) = line();
+        let usage = item.usage(db, defaults, &self.runtimes.live.borrow());
+        let expanded = self.runtimes.expanded.borrow().as_ref() == Some(&item.path);
+        let mark_text = match item.family {
+            Family::Proton => "P",
+            Family::Wine => "W",
+            Family::Umu => "U",
+        };
+        row.append(&stamp(mark_text, item.family));
+        let detail = if usage.games.is_empty() {
+            format!("{}   ·   暂无游戏使用", item.source)
+        } else {
+            format!(
+                "{}   ·   {} 款游戏跟随默认，{} 款单独指定",
+                item.source,
+                usage.games.len() - usage.pinned,
+                usage.pinned
+            )
+        };
+        row.append(&heading(&item.label, &detail));
+        row.append(&self.default_button(item, defaults));
+        let toggle = action(if expanded { "收起" } else { "详情" }, "");
+        let ui = self.clone();
+        let path = item.path.clone();
+        toggle.connect_clicked(move |_| {
+            ui.runtimes
+                .expanded
+                .replace((!expanded).then(|| path.clone()));
+            ui.runtimes.removing.take();
+            ui.render()
+        });
+        row.append(&toggle);
+        if expanded {
+            let info = v(9);
+            margins(&info, 16, 14);
+            info.set_margin_top(0);
+            info.append(&gtk::Separator::new(H));
+            let path = wrapped(&item.path.to_string_lossy(), "sub");
+            path.set_selectable(true);
+            info.append(&path);
+            if !usage.games.is_empty() {
+                let games = wrapped(
+                    &format!("使用中的游戏  ·  {}", usage.games.join("、")),
+                    "muted",
+                );
+                games.set_selectable(true);
+                info.append(&games)
+            }
+            if usage.protected + usage.running > 0 {
+                info.append(&wrapped(
+                    &format!(
+                        "配置、旧版或上次成功记录引用 {} 次，当前运行 {} 个会话。",
+                        usage.protected, usage.running
+                    ),
+                    "muted",
+                ))
+            }
+            let options = h(10);
+            let open = action("打开目录", "");
+            let folder = if item.family == Family::Proton {
+                item.path.as_path()
+            } else {
+                item.path.parent().unwrap_or(&item.path)
+            }
+            .to_owned();
+            let ui = self.clone();
+            open.connect_clicked(move |_| {
+                if let Err(e) = dialogs::reveal(&folder) {
+                    ui.notify(&e)
+                }
+            });
+            options.append(&open);
+            options.append(&space());
+            if item.owned.is_none() {
+                options.append(&txt("由外部管理", "small"))
+            } else if usage.blocked() {
+                options.append(&txt("仍有引用，暂不可移除", "small"))
+            } else if self.runtimes.removing.borrow().as_ref() == Some(&item.path) {
+                let cancel = action("取消", "");
+                let ui = self.clone();
+                cancel.connect_clicked(move |_| {
+                    ui.runtimes.removing.take();
+                    ui.render()
+                });
+                options.append(&cancel);
+                let confirm = action("确认移至回收站", "danger");
+                let ui = self.clone();
+                let item = item.clone();
+                confirm.connect_clicked(move |_| {
+                    let result = item
+                        .removable_dir(&ui.root, &ui.lib.borrow(), &ui.runtimes.live.borrow())
+                        .and_then(|dir| {
+                            gio::File::for_path(dir)
+                                .trash(gio::Cancellable::NONE)
+                                .map_err(err)
+                        });
+                    ui.runtimes.removing.take();
+                    ui.render();
+                    match result {
+                        Ok(()) => ui.notify("已移至回收站。"),
+                        Err(e) => ui.notify(&e),
+                    }
+                });
+                options.append(&confirm)
+            } else {
+                let remove = action("移除版本", "danger");
+                let ui = self.clone();
+                let path = item.path.clone();
+                remove.connect_clicked(move |_| {
+                    ui.runtimes.removing.replace(Some(path.clone()));
+                    ui.render()
+                });
+                options.append(&remove)
+            }
+            info.append(&options);
+            card.append(&info)
+        }
+        self.body.append(&card)
+    }
+    pub(super) fn runtime_page(self: &App, db: &Library, query: &str) {
+        let local = inventory::discover(&self.root, db);
+        let defaults = Choice::defaults(&db.config);
+        let section = self.runtimes.section.get();
+        let tracks = self.runtimes.tracks.borrow();
+        let checking = tracks.values().any(|c| matches!(c.job, Some(Job::Check)));
+        let pending = tracks.values().filter(|c| c.job.is_some()).count();
+        let head = h(10);
+        head.append(&txt("运行环境", "h1"));
+        head.append(&space());
+        let refresh = action("刷新本机", "");
+        let ui = self.clone();
+        refresh.connect_clicked(move |_| {
+            ui.render();
+            ui.notify("本机运行环境已刷新。")
+        });
+        head.append(&refresh);
+        let check = action(
+            if checking {
+                "检查中…"
+            } else {
+                "检查全部更新"
+            },
+            "primary",
+        );
+        check.set_sensitive(!checking);
+        let ui = self.clone();
+        check.connect_clicked(move |_| {
+            if ui.runtimes.section.get() == Section::Installed {
+                ui.select_runtime_section(Section::Tasks)
+            }
+            ui.check_updates(None)
+        });
+        head.append(&check);
+        self.body.append(&head);
+        let cards = h(12);
+        cards.set_homogeneous(true);
+        cards.set_margin_top(17);
+        cards.set_margin_bottom(18);
+        for (f, ic, color, title) in [
+            (Family::Proton, "proton", 4, "默认 Proton"),
+            (Family::Wine, "wine", 3, "默认 Wine"),
+            (Family::Umu, "rocket", 1, "启动工具 · UMU"),
+        ] {
+            let card = area(V, 0, "well");
+            let inner = v(6);
+            margins(&inner, 14, 12);
+            let line = h(7);
+            line.append(&icon(ic, 17, color));
+            line.append(&txt(title, "muted"));
+            inner.append(&line);
+            let path = defaults.get(f);
+            let installed = local
+                .iter()
+                .find(|x| x.family == f && x.is_default(&defaults));
+            let name = installed.map_or_else(
+                || {
+                    if f.configured(&db.config).is_empty() {
+                        "未检测到"
+                    } else {
+                        "指定路径不可用"
+                    }
+                },
+                |x| x.label.as_str(),
+            );
+            let label = one(name.trim_end_matches("-x86_64"), "h2");
+            label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            inner.append(&label);
+            if !path.is_empty() {
+                card.set_tooltip_text(Some(path))
+            }
+            card.append(&inner);
+            cards.append(&card)
+        }
+        self.body.append(&cards);
+        let tabs = h(8);
+        for (tab, text) in [
+            (Section::Catalogue, "下载与更新".into()),
+            (Section::Installed, format!("本机已安装  {}", local.len())),
+            (
+                Section::Tasks,
+                if pending > 0 {
+                    format!("任务  {pending}")
+                } else {
+                    "任务".into()
+                },
+            ),
+        ] {
+            let b = action(&text, if tab == section { "chosen" } else { "flat" });
+            let ui = self.clone();
+            b.connect_clicked(move |_| ui.select_runtime_section(tab));
+            tabs.append(&b)
+        }
+        self.body.append(&tabs);
+        let intro = match section {
+            Section::Catalogue => {
+                "检查更新后可选择历史版本。下载在后台继续，安装后可手动设为默认。"
+            }
+            Section::Installed => {
+                "更改默认版本只影响跟随默认设置的游戏。展开详情可查看路径和引用情况。"
+            }
+            Section::Tasks => "显示本次打开星屿后，各分支最近一次检查或安装的结果。",
+        };
+        let hint = wrapped(intro, "muted");
+        hint.set_margin_top(11);
+        hint.set_margin_bottom(4);
+        self.body.append(&hint);
+        let mut count = 0;
+        if section == Section::Tasks {
+            let mut jobs: Vec<_> = ALL
+                .into_iter()
+                .filter(|k| {
+                    tracks
+                        .get(k)
+                        .is_some_and(|c| c.job.is_some() || c.result.is_some())
+                })
+                .collect();
+            jobs.sort_by_key(|k| tracks[k].job.is_none());
+            let spacer = v(0);
+            spacer.set_height_request(12);
+            self.body.append(&spacer);
+            for k in jobs {
+                if matches_query(k, tracks.get(&k), query) {
+                    self.channel_row(k, &local, &defaults, true);
+                    count += 1
+                }
+            }
+        } else {
+            for f in [Family::Proton, Family::Wine, Family::Umu] {
+                let kinds: Vec<_> = ALL
+                    .into_iter()
+                    .filter(|k| k.family() == f && matches_query(*k, tracks.get(k), query))
+                    .collect();
+                let entries: Vec<_> = local
+                    .iter()
+                    .filter(|x| {
+                        x.family == f
+                            && format!(
+                                "{} {} {} {}",
+                                x.label,
+                                x.source,
+                                x.path.display(),
+                                f.title()
+                            )
+                            .to_lowercase()
+                            .contains(query)
+                    })
+                    .collect();
+                let n = if section == Section::Installed {
+                    entries.len()
+                } else {
+                    kinds.len()
+                };
+                if n == 0 {
+                    continue;
+                }
+                count += n;
+                let group = h(9);
+                group.set_margin_top(14);
+                group.set_margin_bottom(10);
+                group.append(&txt(f.title(), "h2"));
+                group.append(&txt(&n.to_string(), "count"));
+                self.body.append(&group);
+                if section == Section::Installed {
+                    for x in entries {
+                        self.local_row(db, x, &defaults)
+                    }
+                } else {
+                    for k in kinds {
+                        self.channel_row(k, &local, &defaults, false)
+                    }
+                }
+            }
+        }
+        if count == 0 {
+            let msg = if !query.is_empty() {
+                "没有符合搜索条件的运行环境。"
+            } else if section == Section::Tasks {
+                "还没有任务。可以先检查全部更新。"
+            } else {
+                "未检测到本机环境。请在「下载与更新」中安装。"
+            };
+            let empty = txt(msg, "muted");
+            empty.set_halign(Align::Center);
+            empty.set_margin_top(54);
+            self.body.append(&empty)
+        }
+        self.runtimes.tick()
+    }
+}
+fn matches_query(k: Kind, c: Option<&Channel>, query: &str) -> bool {
+    query.is_empty()
+        || k.name().to_lowercase().contains(query)
+        || k.repo().to_lowercase().contains(query)
+        || c.is_some_and(|c| {
+            c.versions
+                .iter()
+                .any(|r| r.label.to_lowercase().contains(query))
+        })
 }

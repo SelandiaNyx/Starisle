@@ -84,3 +84,12 @@ dropdown popover listview row:hover{background:#24384a;color:white;}
 dropdown popover listview row:selected{background:#1d4142;color:#76f0d1;}
 .release-large{color:#93f6da;background:rgba(19,67,64,.88);font-size:15px;font-weight:700;border-radius:8px;padding:4px 9px;}
 .release-number{color:#85dec9;font-size:12px;font-weight:600;}
+.runtime-line{background:#151e2b;border:1px solid #273346;border-radius:12px;}
+.runtime-mark{font-weight:750;font-size:15px;border-radius:11px;}
+.proton-mark{color:#9dcaff;background:#1e324d;}
+.wine-mark{color:#c3b5ff;background:#312b4d;}
+.umu-mark{color:#77e6cd;background:#193b3c;}
+.runtime-count{background:#28474a;color:#8df2dd;border-radius:7px;padding:2px 6px;font-size:11px;font-weight:700;}
+button.runtime-default:disabled{opacity:1;background:transparent;border-color:transparent;color:#6ce3c6;}
+progressbar.runtime-progress trough{background:#334459;border:none;border-radius:6px;min-height:6px;}
+progressbar.runtime-progress progress{min-width:2px;margin:0;background:#6ce3c6;border:none;border-radius:6px;min-height:6px;}

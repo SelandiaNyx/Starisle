@@ -1,5 +1,9 @@
 use super::*;
 use crate::archive;
+use crate::runtimes::{
+    inventory::{self, Local},
+    Family,
+};
 use std::sync::mpsc;
 type Packed = Option<archive::Staging>;
 pub(super) fn parent(b: &Button) -> gtk::Window {
@@ -119,53 +123,62 @@ fn input(title: &str, value: &str, hint: &str, picker: Option<bool>) -> (Row, gt
 fn val(e: &gtk::Entry) -> String {
     e.text().trim().to_string()
 }
-fn version_picker(parent: &Row, entry: &gtk::Entry) {
-    let mut versions = launch::installed_proton();
-    for kind in [crate::runtimes::Kind::Ge, crate::runtimes::Kind::UmuProton] {
-        versions.extend(kind.installed(&data_root()))
-    }
+fn version_picker(parent: &Row, entry: &gtk::Entry, local: &[Local], family: Family, global: bool) {
+    let versions = local
+        .iter()
+        .filter(|v| v.family == family)
+        .cloned()
+        .collect::<Vec<_>>();
     if versions.is_empty() {
         return;
     }
-    let labels: Vec<_> = std::iter::once("选择已安装的 Proton 版本".to_string())
-        .chain(versions.iter().map(|v| {
-            v.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        }))
-        .collect();
+    let labels = [
+        format!("选择已安装的 {} 版本", family.title()),
+        if global {
+            "自动查找".into()
+        } else {
+            "跟随启动器默认设置".into()
+        },
+    ]
+    .into_iter()
+    .chain(
+        versions
+            .iter()
+            .map(|v| format!("{}    ·    {}", v.label, v.source)),
+    )
+    .collect::<Vec<_>>();
     let dd = gtk::DropDown::from_strings(&labels.iter().map(String::as_str).collect::<Vec<_>>());
     let target = entry.clone();
-    dd.connect_selected_notify(move |dd| {
-        let index = dd.selected();
-        if index > 0 {
-            if let Some(p) = versions.get(index as usize - 1) {
-                target.set_text(&p.to_string_lossy());
-                dd.set_selected(0)
+    dd.connect_selected_notify(move |d| {
+        match d.selected() {
+            0 => return,
+            1 => target.set_text(""),
+            n => {
+                if let Some(version) = versions.get(n as usize - 2) {
+                    target.set_text(&version.path.to_string_lossy())
+                }
             }
         }
+        d.set_selected(0)
     });
-    parent.append(&dd);
+    parent.append(&dd)
 }
-fn status(bin: &str, name: &str) -> Label {
-    let path = launch::find(if bin.trim().is_empty() {
-        name
-    } else {
-        bin.trim()
-    });
-    let m = match path {
-        Some(p) => format!("已找到 {}", p.display()),
-        None => format!("未检测到 {name}，可在下方手动指定。"),
-    };
-    wrapped(
-        &m,
-        if m.starts_with("已") {
-            "status"
+fn status(entry: &gtk::Entry, name: &'static str) -> Label {
+    let label = wrapped("", "muted");
+    let msg = label.clone();
+    let refresh = move |e: &gtk::Entry| {
+        let bin = val(e);
+        if let Some(p) = launch::find(if bin.is_empty() { name } else { &bin }) {
+            msg.set_text(&format!("已找到 {}", p.display()));
+            msg.set_css_classes(&["status"]);
         } else {
-            "muted"
-        },
-    )
+            msg.set_text(&format!("未检测到 {name}，可手动指定。"));
+            msg.set_css_classes(&["muted"]);
+        }
+    };
+    refresh(entry);
+    entry.connect_changed(refresh);
+    label
 }
 pub(super) fn reveal(path: &Path) -> Res<()> {
     let uri = gio::File::for_path(path).uri();
@@ -763,10 +776,13 @@ impl Ui {
         body.append(&default_runner);
         let (row, wine) = input("Wine 程序", &cfg.wine, "自动查找 wine", Some(false));
         body.append(&row);
-        body.append(&status(&cfg.wine, "wine"));
+        let local = inventory::discover(&self.root, &self.lib.borrow());
+        version_picker(&body, &wine, &local, Family::Wine, true);
+        body.append(&status(&wine, "wine"));
         let (row, umu) = input("Proton 启动工具", &cfg.umu, "自动查找 umu-run", Some(false));
         body.append(&row);
-        body.append(&status(&cfg.umu, "umu-run"));
+        version_picker(&body, &umu, &local, Family::Umu, true);
+        body.append(&status(&umu, "umu-run"));
         let (row, proton) = input(
             "Proton 版本或目录",
             &cfg.proton,
@@ -774,7 +790,7 @@ impl Ui {
             Some(true),
         );
         body.append(&row);
-        version_picker(&body, &proton);
+        version_picker(&body, &proton, &local, Family::Proton, true);
         body.append(&sep());
         let (row, archives) = input(
             "压缩包解压位置",
@@ -808,6 +824,9 @@ impl Ui {
             };
             if ui.update(|db| db.config = cfg) {
                 parent(b).close();
+                if ui.tab.get() == super::runtime_ui::PAGE {
+                    ui.render()
+                }
                 ui.notify("启动器设置已保存")
             }
         });
@@ -935,6 +954,8 @@ impl Ui {
             Some(false),
         );
         winebox.append(&row);
+        let local = inventory::discover(&self.root, &self.lib.borrow());
+        version_picker(&winebox, &wine, &local, Family::Wine, false);
         body.append(&winebox);
         let (row, umu) = input(
             "UMU 程序",
@@ -947,6 +968,7 @@ impl Ui {
             Some(false),
         );
         probox.append(&row);
+        version_picker(&probox, &umu, &local, Family::Umu, false);
         let (row, proton) = input(
             "Proton 版本或目录",
             &game.proton,
@@ -958,7 +980,7 @@ impl Ui {
             Some(true),
         );
         probox.append(&row);
-        version_picker(&probox, &proton);
+        version_picker(&probox, &proton, &local, Family::Proton, false);
         body.append(&probox);
         let (prefixbox, prefix) = input(
             "Wine 前缀目录",
@@ -989,6 +1011,39 @@ impl Ui {
             label.set_text(r.name());
             refresh(r);
         });
+        if let Some(last) = game.last_good.clone() {
+            let restore = btn("history", "恢复上次成功的运行环境", "", 1);
+            let path = if last.runner == Runner::Wine {
+                &last.wine
+            } else {
+                &last.proton
+            };
+            let valid = last.available();
+            restore.set_sensitive(valid);
+            let note = if valid {
+                format!("{} · {}，保存后生效", last.runner.name(), path)
+            } else {
+                "上次使用的程序已不可用，请先安装相应版本。".into()
+            };
+            restore.set_tooltip_text(Some(&note));
+            let choice = picker.clone();
+            let px = proton.clone();
+            let w = wine.clone();
+            let um = umu.clone();
+            restore.connect_clicked(move |b| {
+                choice.set_selected(last.runner as u32);
+                match last.runner {
+                    Runner::Wine => w.set_text(&last.wine),
+                    Runner::Proton => {
+                        px.set_text(&last.proton);
+                        um.set_text(&last.umu)
+                    }
+                    _ => {}
+                }
+                b.set_label("已填入上次成功的版本，保存后生效")
+            });
+            launch_tab.insert_child_after(&restore, launch_tab.first_child().as_ref());
+        }
         let (row, args) = input(
             "启动参数",
             &game.args,
@@ -1106,6 +1161,7 @@ impl Ui {
                     g.game_version = other.game_version;
                     g.engine = other.engine
                 }
+                g.last_good = None;
                 g.origin = None;
                 g.integration = Default::default();
             }
@@ -1150,6 +1206,7 @@ impl Ui {
                         g.sessions = old.sessions;
                         g.previous = std::mem::take(&mut old.previous);
                         if old.exe == g.exe {
+                            g.last_good = old.last_good.clone();
                             g.game_version = old.game_version.clone();
                             g.integration.detected = old.integration.detected.clone();
                             g.integration.scanned = old.integration.scanned;

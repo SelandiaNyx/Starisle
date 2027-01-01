@@ -1,4 +1,4 @@
-# 星屿 Starisle · 0.5.0
+# 星屿 Starisle · 0.6.0
 
 Rust + GTK 4 的本地 Linux 游戏启动器，使用中文界面。发行包带可直接运行的 x86-64 程序和完整 Rust 工程。Git 仓库只含源码、文档和界面资源。截图使用模拟数据，发行包不含任何游戏或运行库。旧用户直接运行新版即可读取原有游戏库。
 
@@ -63,11 +63,25 @@ Rust + GTK 4 的本地 Linux 游戏启动器，使用中文界面。发行包带
 
 ## 管理 Proton、Wine 和 umu-run
 
-打开侧栏「运行环境」，可单独检查或点击「检查全部更新」。核对来源和标签后按需下载安装，下载期间可以取消。安装完成后在「星屿已安装」选择「设为默认」，单个游戏已有的指定路径优先。使用 Proton 的电脑还需要可用的 umu-run，两者都可在此安装。无需安装 Steam 客户端或 ProtonPlus。第三方发行包仍需系统满足其运行依赖。
+在左侧「工具」中打开「运行环境」。页面顶部显示当前默认的 Proton、Wine 和 UMU。使用 Proton 时需要可用的 umu-run。两者都能在此下载，无需通过 Steam 或 ProtonPlus 安装。第三方运行器和游戏仍可能需要额外的系统依赖。
 
-- 当前提供 x86-64 版本的 [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom/releases)、[UMU-Proton](https://github.com/Open-Wine-Components/umu-proton/releases)、[Wine Builds](https://github.com/Kron4ek/Wine-Builds/releases) 及 [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher/releases) 的 zipapp。
-- 使用 [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release) 的最新发布记录。上游可能标记为 RC，请核对版本号。不会更新其他软件管理的副本。下载依赖 curl、sha256sum、bsdtar，安装在当前用户的数据目录。大小或 SHA-256 不符会停止，旧版本仍可选择。
-- 此功能管理兼容运行环境。Unity 与 RPG Maker 的组件继续从本地游戏提取。
+![运行环境页面，检查更新与选择版本](runtimes.png)
+
+- **下载与更新**　可单独检查某个分支，也可点「检查全部更新」。展开版本列表即可选择历史版本。星屿在新目录安装，旧版本仍可用。只有点击「设为默认」才会更改默认设置。
+- **本机已安装**　列出星屿、系统、Steam、UMU、Lutris、Heroic 和 Flatpak Steam 常见目录下的可用运行器以及手动指定的路径。点「刷新本机」可重新检测。展开「详情」可查看路径、打开目录、确认哪些游戏正在使用这套环境。
+- **任务**　显示本次打开星屿后各分支最近的检查或安装结果。下载期间可切到游戏库、导入游戏、启动游戏。侧栏会显示进度。可在下载阶段取消，进入校验和解压后请等待完成。下载或安装过程中关闭主窗口会最小化。强制结束进程后不会续传。
+
+「设为默认」影响跟随默认设置的游戏。单款游戏可以在「游戏设置 → 运行参数」单独选择已安装的版本，或改回「跟随启动器默认设置」。当 Wine 或 Proton 启动进程正常退出，且使用的程序和版本能定位到本机路径时，星屿会记下这套环境。以后可点击「恢复上次成功的运行环境」并保存。恢复只切换运行方式及路径，不会回退前缀、存档或游戏文件。
+
+只有星屿自己管理的版本可以移至回收站。移除前会检查默认设置、游戏与历史版本、上次成功的环境记录，以及本次由星屿启动的会话。仍有引用时不可移除。确认操作在详情行内完成，不会删除外部工具的副本。
+
+| 类型 | 可下载的 x86-64 版本 |
+| --- | --- |
+| Proton | [GE-Proton](https://github.com/GloriousEggroll/proton-ge-custom/releases)、[UMU-Proton](https://github.com/Open-Wine-Components/umu-proton/releases)、[DW-Proton](https://github.com/dawn-winery/dwproton-mirror/releases)、[Proton-EM](https://github.com/BananaWorks07/Proton/releases)、[Proton-CachyOS](https://github.com/CachyOS/proton-cachyos/releases)、[Proton-Wineland](https://github.com/nanomatters/proton-salkim/releases)、[Proton-RTSP](https://github.com/SpookySkeletons/proton-rtsp/releases) |
+| Wine | [Kron4ek Wine Builds](https://github.com/Kron4ek/Wine-Builds/releases) 提供的 Wine、Wine-Staging、Wine-Staging-Tkg、Wine-Proton |
+| 启动工具 | [umu-launcher](https://github.com/Open-Wine-Components/umu-launcher/releases) 的 umu-run zipapp |
+
+每个仓库读取 [GitHub Releases API](https://docs.github.com/en/rest/releases/releases#list-releases) 最近 30 条记录，跳过草稿、标为预发布的条目以及缺少可信来源、文件大小或 SHA-256 摘要的包。上游有时将 RC 作为正式发布，请核对版本号。检查更新不会下载运行器，也不会更改默认版本。下载使用 curl，校验和解包使用 sha256sum、bsdtar。校验失败会中止安装。Proton-Tkg 暂不提供在线安装，可手动选择已安装的 Proton 目录。Unity 与 RPG Maker 的组件继续从本地游戏提取。
 
 ## 统计与故障排查
 
@@ -163,13 +177,13 @@ cargo test --locked --release
 cargo clippy --release --all-targets --locked -- -D warnings
 ```
 
-`cargo test` 默认运行 36 项检查，包含第一层目录分组、多程序选择、混合目录批量导入、挂载、并行读取、冲突保护和中断恢复测试。另有单独标记的运行器、联网下载和只读报告测试。运行器测试需要独立的临时 XDG 环境和专用测试程序，会实际处理该环境中的测试文件，请勿将它指向正式游戏库。预编译 PNG 已包含在 assets 中，构建不需要 Node.js。若需调整原创插画与图标，可在安装 Node.js 和 rsvg-convert 后运行 `node design/art.mjs` 重新生成。
+`cargo test` 默认运行 40 项检查，包含运行器版本选择、移除保护、第一层目录分组、多程序选择、混合目录批量导入、挂载、并行读取、冲突保护和中断恢复测试。另有单独标记的运行器、联网下载和只读报告测试。运行器测试需要独立的临时 XDG 环境和专用测试程序，会实际处理该环境中的测试文件，请勿将它指向正式游戏库。预编译 PNG 已包含在 assets 中，构建不需要 Node.js。若需调整原创插画与图标，可在安装 Node.js 和 rsvg-convert 后运行 `node design/art.mjs` 重新生成。
 
 | 文件 | 职责 |
 | --- | --- |
 | src/game_version.rs、src/game_version/unity.rs | 游戏发布版本识别、Unity 元数据读取、去除重复版本标记 |
 | src/upgrade.rs、src/ui/updates.rs | 版本匹配、迁移选择、备份及版本切换 |
-| src/runtimes.rs、src/ui/runtime_ui.rs | 运行环境发布源、下载校验、安装与默认版本 |
+| src/runtimes.rs、src/runtimes/inventory.rs、src/ui/runtime_ui.rs | 运行环境发布源、后台任务、安装与引用检查 |
 | src/ui/activity.rs | 游戏统计、日志导出和历史版本入口 |
 | src/model.rs | 数据模型、游戏库读写与设置 |
 | src/import.rs、src/archive.rs | 主程序和引擎候选识别、解压及临时目录清理 |

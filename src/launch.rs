@@ -42,7 +42,7 @@ pub fn find(bin: &str) -> Option<PathBuf> {
         _ => None,
     }
 }
-fn installed_in(base: &Path, bin: &str) -> Vec<PathBuf> {
+pub(crate) fn installed_in(base: &Path, bin: &str) -> Vec<PathBuf> {
     let mut found: Vec<_> = fs::read_dir(base)
         .into_iter()
         .flatten()

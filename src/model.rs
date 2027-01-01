@@ -63,6 +63,8 @@ pub struct Game {
     pub exe: PathBuf,
     pub engine: String,
     pub runner: Runner,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_good: Option<crate::runtimes::inventory::Choice>,
     pub cover: PathBuf,
     pub workdir: PathBuf,
     pub args: String,

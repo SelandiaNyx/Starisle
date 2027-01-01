@@ -47,6 +47,7 @@ pub struct Ui {
     limit: Cell<usize>,
     busy: Cell<bool>,
     storing: Cell<bool>,
+    runtimes: runtime_ui::Hub,
     checking: Cell<bool>,
     reports: RefCell<Option<Vec<crate::sharing::Report>>>,
     indexing: Cell<bool>,
@@ -328,6 +329,7 @@ impl Ui {
             busy: Cell::new(false),
             checking: Cell::new(false),
             storing: Cell::new(false),
+            runtimes: runtime_ui::Hub::default(),
             reports: RefCell::new(None),
             indexing: Cell::new(false),
             refreshing_versions: Cell::new(false),
@@ -337,6 +339,11 @@ impl Ui {
         ui.win.connect_close_request(move |_| {
             if let Some(ui) = weak.upgrade().filter(|ui| !ui.running.borrow().is_empty()) {
                 ui.notify("游戏运行中，已最小化启动器以继续计时。");
+                ui.win.minimize();
+                return glib::Propagation::Stop;
+            }
+            if let Some(ui) = weak.upgrade().filter(|ui| ui.runtimes.downloading()) {
+                ui.notify("运行环境正在下载或安装，已最小化。可在「运行环境」中管理任务。");
                 ui.win.minimize();
                 return glib::Propagation::Stop;
             }
@@ -351,6 +358,9 @@ impl Ui {
         ui.extract_games(false);
         if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "sharing") {
             ui.open_sharing()
+        }
+        if std::env::var_os("STARISLE_PAGE").is_some_and(|p| p == "runtimes") {
+            ui.open_runtimes()
         }
         ui
     }
@@ -609,13 +619,7 @@ impl Ui {
         let ui = self.clone();
         share.connect_clicked(move |_| ui.open_sharing());
         nav.append(&share);
-        let runtimes = btn("rocket", "运行环境", "nav", 0);
-        if let Some(child) = runtimes.child() {
-            child.set_halign(Align::Start)
-        }
-        let app = self.clone();
-        runtimes.connect_clicked(move |_| app.runtime_center());
-        nav.append(&runtimes);
+        nav.append(&self.runtime_nav());
         let bottom = v(10);
         bottom.set_valign(Align::End);
         bottom.set_vexpand(true);
@@ -639,14 +643,21 @@ impl Ui {
         let query = self.search.text().trim().to_lowercase();
         self.sidebar(&db);
         clear(&self.body);
+        self.runtimes.detach();
         self.search
-            .set_placeholder_text(Some(if self.tab.get() == 7 {
+            .set_placeholder_text(Some(if self.tab.get() == runtime_ui::PAGE {
+                "搜索运行环境、版本或来源"
+            } else if self.tab.get() == 7 {
                 "搜索游戏或引擎"
             } else if self.tab.get() == 6 {
                 "搜索组件、版本或游戏"
             } else {
                 "搜索游戏或引擎"
             }));
+        if self.tab.get() == runtime_ui::PAGE {
+            self.runtime_page(&db, &query);
+            return;
+        }
         if self.tab.get() == 7 {
             self.storage_page(&db, &query);
             return;
@@ -1046,10 +1057,17 @@ impl Ui {
         self.active.replace(id.into());
         self.render();
         let cfg = self.lib.borrow().config.clone();
+        use crate::runtimes::inventory::Choice;
+        let actual = Choice::for_game(&game, &Choice::defaults(&cfg));
+        self.runtimes
+            .live
+            .borrow_mut()
+            .insert(game.id.clone(), actual.clone());
         let root = self.root.clone();
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let target = game.clone();
+            let mut target = game.clone();
+            actual.apply(&mut target);
             let result = gio::spawn_blocking(move || {
                 launch::start(
                     &target,
@@ -1065,6 +1083,7 @@ impl Ui {
             match result {
                 Ok((child, lease)) => ui.monitor(game, child, lease),
                 Err(e) => {
+                    ui.runtimes.live.borrow_mut().remove(&game.id);
                     ui.running.borrow_mut().remove(&game.id);
                     ui.render();
                     ui.problem("无法启动游戏", &e);
@@ -1086,7 +1105,9 @@ impl Ui {
         let mut counted = 0;
         glib::timeout_add_local(Duration::from_millis(550), move || {
             let _keep = &lease;
-            match child.try_wait() {
+            let status = child.try_wait();
+            let success = matches!(&status,Ok(Some(code)) if code.success());
+            match status {
                 Ok(None) => {
                     let elapsed = then.elapsed().as_secs();
                     if elapsed >= counted + 30
@@ -1110,8 +1131,17 @@ impl Ui {
                 ),
             }
             ui.running.borrow_mut().remove(&game.id);
+            let last_good = ui
+                .runtimes
+                .live
+                .borrow_mut()
+                .remove(&game.id)
+                .filter(|c| success && c.available());
             ui.update(|db| {
                 if let Some(g) = db.games.iter_mut().find(|g| g.id == game.id) {
+                    if g.exe == game.exe && last_good.is_some() {
+                        g.last_good = last_good
+                    }
                     g.seconds = g.seconds.saturating_add(then.elapsed().as_secs() - counted)
                 }
             });
