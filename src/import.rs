@@ -2,6 +2,7 @@ use crate::{
     archive::{self, Staging},
     launch::executable,
     model::*,
+    storage::{managed::Source, Root},
 };
 use std::{
     collections::HashSet,
@@ -49,10 +50,13 @@ pub struct Pending {
     pub batch: bool,
 }
 impl Pending {
-    fn add(&mut self, source: PathBuf, mut choices: Vec<Game>) {
+    fn add(&mut self, source: PathBuf, mut choices: Vec<Game>, incoming: Option<Source>) {
         if choices.is_empty() {
             self.skipped += 1;
             return;
+        }
+        for g in &mut choices {
+            g.incoming = incoming.clone();
         }
         choices.sort_by_cached_key(|g| g.exe.to_string_lossy().to_lowercase());
         choices.dedup_by(|a, b| a.exe == b.exe);
@@ -294,7 +298,23 @@ pub fn scan(
         existing,
         allow_game_dir,
         archive::Passwords::default(),
+        None,
     )
+}
+fn extract_package(
+    passwords: &mut archive::Passwords,
+    file: &Path,
+    base: &Path,
+    incoming: &mut Option<Source>,
+) -> Res<Staging> {
+    if let Some(source) = incoming.as_ref() {
+        source.before_extract(base)?;
+    }
+    let stage = passwords.extract(file, base, incoming.is_some())?;
+    if let Some(source) = incoming {
+        source.extracted(&stage)?;
+    }
+    Ok(stage)
 }
 pub fn scan_with(
     path: &Path,
@@ -302,7 +322,14 @@ pub fn scan_with(
     existing: &[(PathBuf, Option<(PathBuf, PathBuf)>)],
     allow_game_dir: bool,
     passwords: archive::Passwords,
+    target: Option<&Root>,
 ) -> Res<Pending> {
+    if let Some(root) = target {
+        root.check()?;
+        if base != root.path || path.is_symlink() {
+            return Err("启用自动移动时，请直接选择实际的游戏目录、程序或压缩包。".into());
+        }
+    }
     let p = path.canonicalize().map_err(err)?;
     if p.to_str().is_none() {
         return Err("路径需要使用 UTF-8 编码。".into());
@@ -322,13 +349,14 @@ pub fn scan_with(
         .collect();
     let mut duplicate = 0;
     if allow_game_dir && pending.batch {
+        let incoming = Source::capture(&p, target)?;
         let choices = local_choices(&p)?;
         if !choices.is_empty() {
             if known.contains(p.as_path()) {
                 return Err("这个游戏目录已入库。更新时请选解压到另一个目录的新版。".into());
             }
             pending.batch = false;
-            pending.add(p, choices);
+            pending.add(p, choices, incoming);
             return Ok(pending);
         }
     }
@@ -357,6 +385,14 @@ pub fn scan_with(
                 duplicate += 1;
                 continue;
             }
+            let incoming = match Source::capture(&source, target) {
+                Ok(v) => v,
+                Err(e) => {
+                    pending.errors.push(format!("{} · {e}", name(&source)));
+                    pending.skipped += 1;
+                    continue;
+                }
+            };
             let result = if ty.is_dir() {
                 local_choices(&source)
             } else {
@@ -371,7 +407,7 @@ pub fn scan_with(
                     if count > 5000 {
                         return Err("启动文件超过 5000 个，请分批扫描。".into());
                     }
-                    pending.add(source, choices)
+                    pending.add(source, choices, incoming)
                 }
                 Err(e) => {
                     pending.skipped += 1;
@@ -386,9 +422,10 @@ pub fn scan_with(
         if !allow_game_dir && archived.contains(p.as_path()) {
             return Err("这个压缩包已经在游戏库中。".into());
         }
+        let mut incoming = Source::capture(&p, target)?;
         let mut choices = packed_games(&p, &mut pending.passwords)?;
         if !choices.is_empty() {
-            let stage = pending.passwords.extract(&p, base)?;
+            let stage = extract_package(&mut pending.passwords, &p, base, &mut incoming)?;
             for g in &mut choices {
                 let rel = &g.origin.as_ref().unwrap().1;
                 if !crate::catalog::safe(&stage.path, rel) {
@@ -399,7 +436,7 @@ pub fn scan_with(
                 g.detect_version();
             }
             pending.stage = Some(stage);
-            pending.add(p, choices);
+            pending.add(p, choices, incoming);
         }
     } else if p.is_file() {
         let dir = p.parent().ok_or("无效启动路径")?;
@@ -409,6 +446,7 @@ pub fn scan_with(
         pending.add(
             dir.to_owned(),
             vec![candidate(&p, true).ok_or("无法识别启动程序")?],
+            Source::capture(dir, target)?,
         );
     }
     if pending.groups.is_empty() {
@@ -464,7 +502,7 @@ pub fn expand_with(items: Vec<Game>, base: &Path, mut passwords: archive::Passwo
         }
     }
     for (file, mut g) in packs {
-        let stage = match passwords.extract(&file, base) {
+        let stage = match extract_package(&mut passwords, &file, base, &mut g.incoming) {
             Err(_) if passwords.cancelled => {
                 return Expanded {
                     games: vec![],

@@ -16,6 +16,7 @@ use uuid::Uuid;
 pub mod clean;
 pub mod data;
 pub mod dedup;
+pub mod managed;
 pub mod moves;
 #[cfg(test)]
 mod tests;
@@ -53,6 +54,11 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 }
 impl Config {
     pub fn check_game_disk(&self, path: &Path) -> Res<()> {
+        if let Some(target) = &self.game_dir {
+            if path.starts_with(&target.path) {
+                target.check()?;
+            }
+        }
         for r in &self.roots {
             if path.starts_with(&r.path) {
                 r.check()?;
@@ -78,6 +84,13 @@ impl Root {
         {
             return Err("请选择独立的游戏总目录，请勿与其他游戏库或星屿数据目录重叠。".into());
         }
+        let root = Self::bind(p, true)?;
+        if db.config.roots.iter().any(|r| r.id == root.id) {
+            return Err("此游戏库已经登记。".into());
+        }
+        Ok(root)
+    }
+    fn bind(p: PathBuf, watch: bool) -> Res<Self> {
         let mark = p.join(MARK);
         let id = if mark.try_exists().map_err(err)? {
             marker(&mark)?
@@ -87,14 +100,7 @@ impl Root {
             sync(&p)?;
             id
         };
-        if db.config.roots.iter().any(|r| r.id == id) {
-            return Err("此游戏库已经登记。".into());
-        }
-        Ok(Self {
-            path: p,
-            id,
-            watch: true,
-        })
+        Ok(Self { path: p, id, watch })
     }
     pub fn check(&self) -> Res<()> {
         if self.path.canonicalize().ok().as_ref() != Some(&self.path)

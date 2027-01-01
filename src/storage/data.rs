@@ -97,6 +97,11 @@ pub fn migrate_locked(anchor: &Path, dest: &Path) -> Res<String> {
             .any(|p| overlaps(dest, p))
         || db.config.roots.iter().any(|r| overlaps(dest, &r.path))
         || db
+            .config
+            .game_dir
+            .as_ref()
+            .is_some_and(|r| overlaps(dest, &r.path))
+        || db
             .games
             .iter()
             .flat_map(|g| std::iter::once(g).chain(&g.previous))

@@ -189,6 +189,11 @@ impl Plan {
             let conflict = |p: &Path| v.contains(p);
             if db.config.roots.iter().any(|r| conflict(&r.path))
                 || conflict(&db.config.archive_dir)
+                || db
+                    .config
+                    .game_dir
+                    .as_ref()
+                    .is_some_and(|r| conflict(&r.path))
                 || conflict(&db.saves.location(root).dir)
                 || FAMILIES
                     .iter()

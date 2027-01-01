@@ -22,6 +22,10 @@
 
 运行器使用时间记录在 library.json 的 runtime_history 中。仅记录星屿成功创建启动进程后解析到的版本，历史未知时按首次检测时间计算。卸载清单、引用切换和占用统计见 src/runtimes/manage.rs 和 manage/。确认页见 src/ui/runtime_ui/management.rs。测试卸载时同时隔离 HOME、XDG_DATA_HOME 和 STARISLE_HOME，确保测试回收站、运行器和游戏库都属于临时目录。
 
+## 统一存放与来源清理
+
+启动器设置的 game_dir 与旧的 archive_dir 分开保存。前者需要用户显式选择并校验硬盘标记。导入事务见 src/storage/managed.rs，保存顺序见 src/ui/updates.rs。来源授权只在本次导入中有效，不能从游戏库的 origin 推导删除操作。必须先校验副本、提交游戏库，再清理成功入库项目的来源。测试只用隔离目录中的可丢弃文件。
+
 ## 多硬盘和迁移排查
 
 先使用 `./starisle --check-data` 检查。数据迁移后从最初目录的 .starisle-location.json 定位当前数据目录。核对 .starisle-data、游戏盘的 .starisle-library 标记以及硬盘实际挂载位置。不得把旧副本误认为最新进度。不要手动修改历史存档索引，恢复时按旧数据目录和 past_dirs 解析路径。

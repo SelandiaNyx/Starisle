@@ -144,6 +144,11 @@ pub fn prepare(base: &Path, db: &Library, id: &str, to: &Root) -> Res<Moved> {
         || (old.starts_with(base) && !old.starts_with(base.join("imports")))
         || old == gtk::glib::home_dir()
         || db.config.archive_dir.starts_with(&old)
+        || db
+            .config
+            .game_dir
+            .as_ref()
+            .is_some_and(|r| r.path.starts_with(&old))
         || [&db.config.proton, &db.config.wine, &db.config.umu]
             .iter()
             .any(|p| Path::new(p).starts_with(&old))

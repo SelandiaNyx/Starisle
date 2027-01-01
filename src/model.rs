@@ -89,6 +89,9 @@ pub struct Game {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previous: Vec<Game>,
     pub origin: Option<(PathBuf, PathBuf)>,
+    // Only a live import can authorize removing a source. Never deserialize this.
+    #[serde(skip)]
+    pub incoming: Option<crate::storage::managed::Source>,
     pub integration: Integration,
     pub display: crate::display::Display,
 }
@@ -142,10 +145,14 @@ pub struct Config {
     pub umu: String,
     pub proton: String,
     pub archive_dir: PathBuf,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_dir: Option<crate::storage::Root>,
 }
 impl Config {
     pub fn archives(&self, root: &Path) -> PathBuf {
-        if self.archive_dir.as_os_str().is_empty() {
+        if let Some(target) = &self.game_dir {
+            target.path.clone()
+        } else if self.archive_dir.as_os_str().is_empty() {
             root.join("imports")
         } else {
             self.archive_dir.clone()

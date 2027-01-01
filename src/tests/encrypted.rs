@@ -62,7 +62,7 @@ fn zip_wrong_then_correct_and_no_saved_password() {
         ("甲.zip", false, key("mistaken")),
         ("甲.zip", true, key(password)),
     ]);
-    let pending = import::scan_with(&file, &base, &[], true, keys).unwrap();
+    let pending = import::scan_with(&file, &base, &[], true, keys, None).unwrap();
     let game = pending.groups[0].choose(None).unwrap();
     assert_eq!(fs::read(&game.exe).unwrap(), b"MZ fixture");
     assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
@@ -90,7 +90,7 @@ fn batch_keeps_primary_and_remembers_per_archive_header_exceptions() {
         ("A.7z", true, key("main")),
         ("B.7z", true, key(" 临时 密码 ")),
     ]);
-    let mut scan = import::scan_with(&packs, &base, &[], false, keys).unwrap();
+    let mut scan = import::scan_with(&packs, &base, &[], false, keys, None).unwrap();
     assert_eq!(scan.groups.len(), 5, "{:?}", scan.errors);
     assert!(!base.exists());
     let selected = scan
@@ -164,7 +164,7 @@ fn invalid_or_unselected_archives_never_need_an_extraction_password() {
     let (src, packs, base) = fixture(&t);
     pack(&src, &packs.join("A.zip"), &[], "notused");
     fs::write(packs.join("Broken.zip"), b"invalid").unwrap();
-    let scan = import::scan_with(&packs, &base, &[], false, script(vec![])).unwrap();
+    let scan = import::scan_with(&packs, &base, &[], false, script(vec![]), None).unwrap();
     assert_eq!(scan.groups.len(), 1);
     assert_eq!(scan.errors.len(), 1);
     assert!(import::expand_with(vec![], &base, scan.passwords)
@@ -194,7 +194,7 @@ fn rar4_and_rar5_headers_and_solid_data() {
         ]);
         match keys.entries(&file).and_then(|entries| {
             assert_eq!(entries.len(), 4);
-            keys.extract(&file, &t.0)
+            keys.extract(&file, &t.0, false)
         }) {
             Ok(stage) => {
                 for item in ["a.txt", "b.txt", "c.txt", "d.txt"] {
@@ -208,4 +208,52 @@ fn rar4_and_rar5_headers_and_solid_data() {
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn managed_batch_only_removes_successfully_imported_archives() {
+    use crate::storage::managed;
+    let t = Temp::make();
+    let (src, packs, dest) = fixture(&t);
+    let base = t.0.join("launcher");
+    fs::create_dir(&dest).unwrap();
+    let mut db = Library::default();
+    db.config.game_dir = managed::select(&dest, &base, &db).unwrap();
+    for (name, password) in [("A.zip", "one"), ("B.zip", "two"), ("C.zip", "one")] {
+        pack(&src, &packs.join(name), &["-mem=AES256"], password);
+    }
+    let passwords = script(vec![
+        ("A.zip", false, key("one")),
+        ("B.zip", true, Answer::Skip),
+    ]);
+    let pending = import::scan_with(
+        &packs,
+        &dest,
+        &[],
+        false,
+        passwords,
+        db.config.game_dir.as_ref(),
+    )
+    .unwrap();
+    let selected = pending
+        .groups
+        .iter()
+        .map(|g| g.choose(None).unwrap())
+        .collect();
+    let mut result = import::expand_with(selected, &dest, pending.passwords);
+    assert_eq!(result.errors.len(), 1);
+    let placement =
+        managed::Placement::prepare(&base, &db, &mut result.games, result.stages).unwrap();
+    assert_eq!(fs::read_dir(&packs).unwrap().count(), 3);
+    db.games = result.games;
+    db.save(&base).unwrap();
+    assert!(placement.commit().run().is_empty());
+    assert_eq!(fs::read_dir(&packs).unwrap().count(), 1);
+    assert!(packs.join("B.zip").is_file());
+    for name in ["A", "C"] {
+        assert_eq!(
+            fs::read(dest.join(name).join("data/中文素材.dat")).unwrap(),
+            b"content"
+        );
+    }
 }

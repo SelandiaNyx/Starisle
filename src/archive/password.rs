@@ -89,19 +89,19 @@ impl Passwords {
             result => result,
         })
     }
-    pub fn extract(&mut self, file: &Path, base: &Path) -> Res<Staging> {
+    pub fn extract(&mut self, file: &Path, base: &Path, managed: bool) -> Res<Staging> {
         let mut external = false;
         self.read(file, |key| {
             // A failed decoder may have created files before reporting an error.
             // Each attempt starts in a new directory, guarded even on cancellation.
-            let mut stage = super::staging(file, base)?;
+            let mut stage = super::staging(file, base, managed)?;
             if !external {
                 match super::unpack(file, Some(&stage.path), false, key) {
                     Ok(_) => return Ok(stage),
                     Err(Failure::Seven) => {
                         external = true;
                         drop(stage);
-                        stage = super::staging(file, base)?;
+                        stage = super::staging(file, base, managed)?;
                     }
                     Err(e) => return Err(e),
                 }

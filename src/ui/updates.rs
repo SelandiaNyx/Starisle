@@ -241,6 +241,15 @@ impl Ui {
         }
         let (w, body, foot, error) = window(&self.win, "确认游戏更新", 646);
         body.append(&wrapped(&format!("共 {} 款，{} 款需要核对。更新会替换库中条目，旧目录和共享清单保留，可在「记录与版本」切回。",items.len(),review.len()),"muted"));
+        dialogs::import_notice(
+            &body,
+            &db.config,
+            if items.len() == 1 {
+                items.first()
+            } else {
+                None
+            },
+        );
         let games = Rc::new(db.games.clone());
         let mut reviews = vec![];
         for (i, found) in review {
@@ -333,8 +342,8 @@ impl Ui {
     }
     fn apply_import(
         self: &App,
-        items: Vec<Game>,
-        mut stages: Vec<Staging>,
+        mut items: Vec<Game>,
+        stages: Vec<Staging>,
         updates: Vec<(usize, String, Choices)>,
     ) {
         let db = self.lib.borrow();
@@ -365,8 +374,10 @@ impl Ui {
                 self.notify("游戏库已变化，请重新扫描。");
                 return;
             };
-            jobs.push((old.clone(), items[*i].clone(), choices.local.clone()));
+            jobs.push((old.clone(), *i, choices.local.clone()));
         }
+        let snapshot = db.clone();
+        let managed = db.config.game_dir.is_some();
         drop(db);
         if self.storing.replace(true) {
             self.notify("请等待文件处理完成。");
@@ -379,26 +390,46 @@ impl Ui {
         let root = self.root.clone();
         let (w, body, foot, _) = window(&self.win, "正在保存游戏", 438);
         foot.set_visible(false);
-        body.append(&txt("正在迁移所选文件并写入游戏库…", "muted"));
+        let progress = wrapped(
+            if managed {
+                "正在存放并校验游戏文件，请勿修改源文件或断开硬盘。"
+            } else {
+                "正在迁移所选文件并写入游戏库…"
+            },
+            "muted",
+        );
+        let row = h(12);
+        let spinner = gtk::Spinner::new();
+        spinner.start();
+        row.append(&spinner);
+        row.append(&progress);
+        body.append(&row);
+        let hold = self.win.application().unwrap().hold();
         w.set_deletable(false);
         w.connect_close_request(|_| glib::Propagation::Stop);
         w.present();
         glib::spawn_future_local(async move {
-            let r = gio::spawn_blocking(move || -> Res<Migration> {
+            let _hold = hold;
+            let r = gio::spawn_blocking(move || -> Res<_> {
+                let mut placement = crate::storage::managed::Placement::prepare(
+                    &root, &snapshot, &mut items, stages,
+                )?;
                 let mut m = Migration::default();
-                for (old, new, files) in jobs {
-                    m.copy(&root, &old, &new, &files)?
+                for (old, index, files) in jobs {
+                    let new = &items[index];
+                    m.copy(&root, &old, new, &files)?;
+                    placement.migrated(new, &files)?;
                 }
-                Ok(m)
+                Ok((items, m, placement))
             })
             .await
             .unwrap_or_else(|_| Err("文件迁移意外中止".into()));
-            w.destroy();
-            ui.storing.set(false);
-            let mut m = match r {
+            let (items, mut m, placement) = match r {
                 Ok(m) => m,
                 Err(e) => {
-                    ui.problem("迁移失败，旧版仍在库中", &e);
+                    w.destroy();
+                    ui.storing.set(false);
+                    ui.problem("导入失败，来源已保留", &e);
                     return;
                 }
             };
@@ -413,11 +444,20 @@ impl Ui {
                     }
                 }
             }) {
+                w.destroy();
+                ui.storing.set(false);
                 return;
             }
             m.commit();
-            for stage in &mut stages {
-                stage.keep()
+            let cleanup = placement.commit();
+            progress.set_text("游戏已入库，正在检查并清理来源…");
+            let warnings = gio::spawn_blocking(move || cleanup.run())
+                .await
+                .unwrap_or_else(|_| vec!["清理任务中断，请检查原文件。".to_string()]);
+            w.destroy();
+            ui.storing.set(false);
+            if !warnings.is_empty() {
+                ui.problem("游戏已入库，部分原件未能清理", &warnings.join("\n"));
             }
             ui.active.replace(id);
             ui.reports.take();

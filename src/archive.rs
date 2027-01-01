@@ -35,7 +35,7 @@ use std::{
     io::Write,
     os::unix::{
         ffi::OsStrExt,
-        fs::{DirBuilderExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -101,15 +101,32 @@ impl Reader {
 pub struct Staging {
     pub path: PathBuf,
     kept: bool,
+    identity: (u64, u64),
 }
 impl Drop for Staging {
     fn drop(&mut self) {
-        if !self.kept {
+        if !self.kept && self.current() {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
 impl Staging {
+    pub(crate) fn track(path: PathBuf) -> Res<Self> {
+        let m = path.symlink_metadata().map_err(err)?;
+        if !m.is_dir() {
+            return Err("临时目录已更改。".into());
+        }
+        Ok(Self {
+            path,
+            kept: false,
+            identity: (m.dev(), m.ino()),
+        })
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && self.identity == (m.dev(), m.ino()))
+    }
     pub fn keep(&mut self) {
         self.kept = true
     }
@@ -127,26 +144,28 @@ fn relative(raw: &str) -> Res<PathBuf> {
     }
     Ok(p.to_owned())
 }
-fn staging(file: &Path, base: &Path) -> Res<Staging> {
+fn staging(file: &Path, base: &Path, managed: bool) -> Res<Staging> {
     if !base.is_absolute() {
         return Err("解压目录需要绝对路径。".into());
     }
-    fs::create_dir_all(base).map_err(err)?;
+    if !managed {
+        fs::create_dir_all(base).map_err(err)?;
+    }
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("game");
-    let dest = base.join(format!(
-        "{}-{}",
-        stem.chars().take(45).collect::<String>(),
-        uuid::Uuid::new_v4().simple()
-    ));
+    let dest = if managed {
+        base.join(format!(".starisle-import-{}", uuid::Uuid::new_v4()))
+    } else {
+        base.join(format!(
+            "{}-{}",
+            stem.chars().take(45).collect::<String>(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    };
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&dest)
         .map_err(err)?;
-    let out = Staging {
-        path: dest,
-        kept: false,
-    };
-    Ok(out)
+    Staging::track(dest)
 }
 // libarchive decodes file names through the C locale. Use UTF-8 on just
 // this worker, including when called outside a running GTK application.

@@ -288,3 +288,282 @@ fn migrates_v1_through_v4_without_overwriting_prior_library() {
         assert_eq!(fs::read(base.join("library.before-1.0.json")).unwrap(), src)
     }
 }
+
+mod managed_import {
+    use super::*;
+    use crate::archive::Passwords;
+    use crate::upgrade;
+    use managed::Placement;
+    fn setup(t: &Lab) -> (PathBuf, PathBuf, Library) {
+        let base = t.folder("data");
+        let dest = t.folder("games");
+        let mut db = Library::default();
+        db.config.game_dir = managed::select(&dest, &base, &db).unwrap();
+        db.save(&base).unwrap();
+        let loaded = Library::load(&base).unwrap();
+        (base, dest, loaded)
+    }
+    fn scan(db: &Library, path: &Path) -> import::Pending {
+        let root = db.config.game_dir.as_ref().unwrap();
+        import::scan_with(
+            path,
+            &root.path,
+            &[],
+            true,
+            Passwords::default(),
+            Some(root),
+        )
+        .unwrap()
+    }
+    fn game(db: &Library, path: &Path) -> Game {
+        scan(db, path).groups[0].choose(None).unwrap()
+    }
+    fn pack(t: &Lab, name: &str) -> PathBuf {
+        let src = t.folder("fixture");
+        t.game("fixture/外层");
+        fs::write(src.join("extras"), b"keep").unwrap();
+        let path = t.0.join(name);
+        let tool = crate::launch::find("7zz")
+            .or_else(|| crate::launch::find("7z"))
+            .unwrap();
+        assert!(std::process::Command::new(tool)
+            .current_dir(src)
+            .arg("a")
+            .arg(&path)
+            .arg(".")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        path
+    }
+    #[test]
+    fn opt_in_does_not_reinterpret_legacy_archive_path() {
+        let t = Lab::new();
+        let base = t.folder("data");
+        let archives = t.folder("packs");
+        let mut db = Library::default();
+        db.config.archive_dir = archives.clone();
+        db.save(&base).unwrap();
+        let db = Library::load(&base).unwrap();
+        assert!(db.config.game_dir.is_none());
+        assert_eq!(db.config.archives(&base), archives);
+        let path = pack(&t, "demo.zip");
+        let p = import::scan(&path, &archives, &[], true).unwrap();
+        let mut items = vec![p.groups[0].choose(None).unwrap()];
+        let plan = Placement::prepare(&base, &db, &mut items, vec![p.stage.unwrap()]).unwrap();
+        assert!(plan.commit().run().is_empty());
+        assert!(items[0].exe.is_file() && path.is_file());
+        assert!(managed::select(&base, &base, &db).is_err());
+        assert!(managed::select(Path::new("relative"), &base, &db).is_err());
+        assert!(managed::select(Path::new(""), &base, &db)
+            .unwrap()
+            .is_none());
+    }
+    #[test]
+    fn exe_moves_its_whole_directory_once_and_rebases_paths() {
+        let t = Lab::new();
+        let (base, dest, mut db) = setup(&t);
+        let src = t.game("in/星 海").exe;
+        let dir = src.parent().unwrap();
+        let folder = t.folder("in/星 海/data");
+        let file = folder.join("存档.dat");
+        fs::write(&file, b"save").unwrap();
+        fs::hard_link(&file, dir.join("cover")).unwrap();
+        symlink("data/存档.dat", dir.join("inside")).unwrap();
+        let mut g = game(&db, &src);
+        g.workdir = dir.to_owned();
+        g.cover = dir.join("cover");
+        g.save_dir = Some(folder);
+        g.prefix = t.folder("prefix");
+        let mut items = vec![g];
+        let plan = Placement::prepare(&base, &db, &mut items, vec![]).unwrap();
+        let new = dest.join("星 海");
+        assert_eq!(items[0].workdir, new);
+        assert_eq!(items[0].cover, new.join("cover"));
+        assert_eq!(items[0].save_dir, Some(new.join("data")));
+        assert_eq!(items[0].prefix, t.0.join("prefix"));
+        assert_eq!(fs::read(new.join("inside")).unwrap(), b"save");
+        db.games = items;
+        db.save(&base).unwrap();
+        assert!(src.is_file());
+        assert_eq!(
+            Library::load(&base).unwrap().games[0].exe,
+            new.join("Game.exe")
+        );
+        assert!(plan.commit().run().is_empty());
+        assert!(!dir.exists());
+        assert!(dir.parent().unwrap().is_dir());
+        db.games.clear();
+        let mut items = vec![game(&db, &new)];
+        let again = Placement::prepare(&base, &db, &mut items, vec![]).unwrap();
+        assert!(again.commit().run().is_empty());
+        assert_eq!(items[0].exe, new.join("Game.exe"));
+        assert!(!dest.join("星 海 (2)").exists());
+    }
+    #[test]
+    fn mixed_selected_sources_keep_wrapper_and_avoid_name_collision() {
+        let t = Lab::new();
+        let (base, dest, mut db) = setup(&t);
+        let existing = t.game("games/相遇");
+        let selected = t.game("batch/相遇");
+        let skipped = t.game("batch/skipped");
+        let pack = pack(&t, "batch/相遇.zip");
+        let p = scan(&db, &t.0.join("batch"));
+        assert!(p.batch);
+        let chosen = p
+            .groups
+            .iter()
+            .filter(|g| g.title() == "相遇")
+            .map(|g| g.choose(None).unwrap())
+            .collect();
+        let mut out = import::expand_with(chosen, &dest, p.passwords);
+        assert!(out.errors.is_empty());
+        let plan = Placement::prepare(&base, &db, &mut out.games, out.stages).unwrap();
+        assert!(pack.is_file() && selected.exe.is_file());
+        db.games = out.games;
+        db.save(&base).unwrap();
+        assert!(plan.commit().run().is_empty());
+        assert!(skipped.exe.is_file() && existing.exe.is_file());
+        assert!(!pack.exists() && !selected.exe.parent().unwrap().exists());
+        assert_eq!(db.games[0].exe, dest.join("相遇 (2)/Game.exe"));
+        assert_eq!(db.games[1].exe, dest.join("相遇 (3)/外层/Game.exe"));
+        assert_eq!(fs::read(dest.join("相遇 (3)/extras")).unwrap(), b"keep");
+        assert!(db.games[1].origin.is_none());
+    }
+    #[test]
+    fn cancel_and_failed_database_write_leave_sources() {
+        let t = Lab::new();
+        let (base, dest, mut db) = setup(&t);
+        let exe = t.game("batch/game").exe;
+        let zip = pack(&t, "batch/demo.zip");
+        drop(scan(&db, &zip));
+        assert!(zip.exists());
+        assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        let p = scan(&db, exe.parent().unwrap().parent().unwrap());
+        let chosen = p.groups.iter().map(|g| g.choose(None).unwrap()).collect();
+        let mut out = import::expand_with(chosen, &dest, p.passwords);
+        let plan = Placement::prepare(&base, &db, &mut out.games, out.stages).unwrap();
+        db.games = out.games;
+        fs::rename(base.join("library.json"), base.join("old")).unwrap();
+        fs::create_dir(base.join("library.json")).unwrap();
+        assert!(db.save(&base).is_err());
+        drop(plan);
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 1);
+        assert!(exe.is_file() && zip.is_file());
+    }
+
+    #[test]
+    fn changed_archive_or_extracted_file_cannot_authorize_deletion() {
+        let t = Lab::new();
+        let (base, dest, db) = setup(&t);
+        let zip = pack(&t, "demo.zip");
+        for change in 0..3 {
+            let p = scan(&db, &zip);
+            let mut items = vec![p.groups[0].choose(None).unwrap()];
+            let stage = p.stage.unwrap();
+            match change {
+                0 => fs::write(stage.path.join("extras"), b"changed").unwrap(),
+                1 => {
+                    items[0] =
+                        serde_json::from_slice(&serde_json::to_vec(&items[0]).unwrap()).unwrap()
+                }
+                _ => fs::write(&zip, b"replacement").unwrap(),
+            }
+            assert!(Placement::prepare(&base, &db, &mut items, vec![stage]).is_err());
+            assert!(zip.is_file());
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 1);
+        }
+    }
+    #[test]
+    fn cleanup_checks_both_copies_and_the_disk_again() {
+        for change in 0..4 {
+            let t = Lab::new();
+            let (base, dest, mut db) = setup(&t);
+            let exe = t.game("incoming/demo").exe;
+            let mut items = vec![game(&db, &exe)];
+            let job = Placement::prepare(&base, &db, &mut items, vec![]).unwrap();
+            db.games = items;
+            db.save(&base).unwrap();
+            match change {
+                0 => fs::write(&exe, b"modified").unwrap(),
+                1 => fs::write(&db.games[0].exe, b"modified").unwrap(),
+                2 => fs::write(dest.join(MARK), Uuid::new_v4().to_string()).unwrap(),
+                _ => fs::write(exe.with_file_name("extra"), b"added").unwrap(),
+            }
+            assert_eq!(job.commit().run().len(), 1);
+            assert!(exe.is_file());
+            assert!(db.games[0].exe.is_file());
+        }
+    }
+    #[test]
+    fn protects_roots_existing_games_and_external_links() {
+        let t = Lab::new();
+        let (base, dest, mut db) = setup(&t);
+        let exe = t.game("incoming").exe;
+        let outside = t.game("separate").exe;
+        let dir = exe.parent().unwrap();
+        let attempt = |db: &Library| Placement::prepare(&base, db, &mut [game(db, &exe)], vec![]);
+        db.games.push(t.game("incoming/other"));
+        assert!(attempt(&db).is_err());
+        db.games.clear();
+        symlink(&outside, dir.join("link")).unwrap();
+        assert!(attempt(&db).is_err());
+        assert!(import::scan_with(
+            &dir.join("link"),
+            &dest,
+            &[],
+            true,
+            Passwords::default(),
+            db.config.game_dir.as_ref()
+        )
+        .is_err());
+        fs::remove_file(dir.join("link")).unwrap();
+        let r = Root::add(dir, &base, &db).unwrap();
+        db.config.roots.push(r);
+        assert!(attempt(&db).is_err());
+        assert!(exe.is_file() && outside.is_file());
+        let mut items = vec![game(&db, &outside)];
+        fs::rename(&dest, t.0.join("offline")).unwrap();
+        fs::create_dir(&dest).unwrap();
+        assert!(Placement::prepare(&base, &db, &mut items, vec![]).is_err());
+        assert_eq!(fs::read_dir(dest).unwrap().count(), 0);
+    }
+    #[test]
+    fn update_migrates_saves_into_the_copy_and_keeps_previous_version() {
+        let t = Lab::new();
+        let (base, dest, mut db) = setup(&t);
+        let old = t.game("games/Example");
+        let new = t.game("update/Example");
+        fs::write(old.exe.with_file_name("Save01.dat"), b"old save").unwrap();
+        fs::write(new.exe.with_file_name("Save01.dat"), b"fresh").unwrap();
+        let files = upgrade::files(&old, &new).unwrap();
+        assert_eq!(files.len(), 1);
+        let mut games = vec![game(&db, &new.exe)];
+        db.games.push(old.clone());
+        let mut plan = Placement::prepare(&base, &db, &mut games, vec![]).unwrap();
+        let mut m = upgrade::Migration::default();
+        m.copy(&base, &old, &games[0], &files).unwrap();
+        plan.migrated(&games[0], &files).unwrap();
+        assert_eq!(
+            fs::read(new.exe.with_file_name("Save01.dat")).unwrap(),
+            b"fresh"
+        );
+        db.games[0] = upgrade::replace(
+            &base,
+            old.clone(),
+            games.pop().unwrap(),
+            &Default::default(),
+        );
+        db.save(&base).unwrap();
+        m.commit();
+        assert!(plan.commit().run().is_empty());
+        assert_eq!(
+            fs::read(dest.join("Example (2)/Save01.dat")).unwrap(),
+            b"old save"
+        );
+        assert!(old.exe.exists() && !new.exe.exists());
+        upgrade::switch(&mut db.games[0], 0).unwrap();
+        assert_eq!(db.games[0].exe, old.exe);
+    }
+}
