@@ -291,3 +291,120 @@ fn encrypted_collection_prompts_once_and_extracts_once() {
         .unwrap()
         .contains(key_text));
 }
+
+// A visible header with BCJ2 and four encrypted streams is rejected as
+// "Damaged 7-Zip archive" by libarchive 3.8.12, before it sees any entry.
+fn bcj2_archive(src: &Path, file: &Path) {
+    pack(
+        src,
+        file,
+        &[
+            "-mhe=off",
+            "-m0=BCJ2",
+            "-m1=LZMA2:d=1m",
+            "-m2=LZMA:d=1m:lc=0:lp=2",
+            "-m3=LZMA:d=1m:lc=0:lp=2",
+            "-mb0:1",
+            "-mb0s1:2",
+            "-mb0s2:3",
+        ],
+        "fixture-key",
+    );
+}
+
+#[test]
+fn bcj2_aes_direct_import_retries_and_checks_extracted_bytes() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let exe = [b"MZ".as_slice(), &[0xe8, 0, 0, 0x12, 0].repeat(8192)].concat();
+    fs::write(src.join("Game.exe"), &exe).unwrap();
+    let file = packs.join("Game.7z");
+    bcj2_archive(&src, &file);
+    let keys = script(vec![
+        ("Game.7z", false, key("wrong")),
+        ("Game.7z", true, key("fixture-key")),
+    ]);
+    let pending = import::scan_with(&file, &base, &[], true, keys, None).unwrap();
+    let game = pending.groups[0].choose(None).unwrap();
+    assert_eq!(fs::read(&game.exe).unwrap(), exe);
+    assert_eq!(
+        fs::read(game.exe.parent().unwrap().join("data/中文素材.dat")).unwrap(),
+        b"content"
+    );
+    assert_eq!(fs::read_dir(&base).unwrap().count(), 1);
+    drop(pending);
+    assert_eq!(fs::read_dir(base).unwrap().count(), 0);
+    assert!(file.is_file());
+}
+
+#[test]
+fn bcj2_aes_batch_preview_needs_no_key_and_expansion_reuses_one() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    for name in ["A.7z", "B.7z"] {
+        bcj2_archive(&src, &packs.join(name));
+    }
+    let scan = import::scan_with(&packs, &base, &[], false, script(vec![]), None).unwrap();
+    assert_eq!(scan.groups.len(), 2, "{:?}", scan.errors);
+    assert!(!base.exists());
+    let selected = scan
+        .groups
+        .iter()
+        .map(|g| g.choose(None).unwrap())
+        .collect();
+    let out = import::expand_with(
+        selected,
+        &base,
+        script(vec![("A.7z", false, key("fixture-key"))]),
+    );
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    assert_eq!(out.games.len(), 2);
+    assert!(out
+        .games
+        .iter()
+        .all(|g| fs::read(&g.exe).unwrap() == b"MZ fixture"));
+}
+
+#[test]
+fn bcj2_aes_truncated_archive_is_rejected_without_cleanup_of_source() {
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let file = packs.join("Truncated.7z");
+    bcj2_archive(&src, &file);
+    let mut bytes = fs::read(&file).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(&file, &bytes).unwrap();
+    assert!(import::scan_with(&file, &base, &[], true, script(vec![]), None).is_err());
+    assert_eq!(fs::read(&file).unwrap(), bytes);
+    assert!(!base.exists() || fs::read_dir(base).unwrap().count() == 0);
+}
+
+#[test]
+fn bcj2_aes_asset_names_round_trip_as_distinct_unix_bytes() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = Temp::make();
+    let (src, packs, base) = fixture(&t);
+    let names = [b"sprite-\xfe.dat", b"sprite-\xff.dat"].map(|v| std::ffi::OsStr::from_bytes(v));
+    for name in names {
+        fs::write(src.join("data").join(name), name.as_bytes()).unwrap();
+    }
+    let file = packs.join("Assets.7z");
+    bcj2_archive(&src, &file);
+    let pending = import::scan_with(
+        &file,
+        &base,
+        &[],
+        true,
+        script(vec![("Assets.7z", false, key("fixture-key"))]),
+        None,
+    )
+    .unwrap();
+    let game = pending.groups[0].choose(None).unwrap();
+    assert!(serde_json::to_string(&game).is_ok());
+    for name in names {
+        let path = game.exe.parent().unwrap().join("data").join(name);
+        assert_eq!(fs::read(path).unwrap(), name.as_bytes());
+    }
+    drop(pending);
+    assert!(file.is_file());
+}

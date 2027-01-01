@@ -403,7 +403,10 @@ fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game
             seen.extend(path.ancestors().take_while(|p| !p.as_os_str().is_empty()));
         }
         let Some(dir) = path.parent() else { continue };
-        if path.components().count() > DEPTH
+        // Keep raw asset names during extraction. A launcher must also be
+        // representable in library.json, just as for local folder imports.
+        if path.to_str().is_none()
+            || path.components().count() > DEPTH
             || name(path).starts_with('.')
             || dir.iter().any(ignored_dir)
         {

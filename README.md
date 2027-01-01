@@ -26,4 +26,4 @@ curl -fsSL https://raw.githubusercontent.com/SelandiaNyx/Starisle/main/install.s
 
 ![星屿游戏库，展示不同启动方式和游戏版本](preview.png)
 
-[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [V1.5.0 发布记录](https://github.com/SelandiaNyx/Starisle/releases/tag/v1.5.0)
+[完整使用指南](GUIDE.md) · [存档备份](GUIDE.md#存档管理中心) · [文件共享与恢复](GUIDE.md#文件共享与一键恢复) · [源码构建](GUIDE.md#文件和开发) · [V1.5.1 发布记录](https://github.com/SelandiaNyx/Starisle/releases/tag/v1.5.1)

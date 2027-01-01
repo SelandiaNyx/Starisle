@@ -30,11 +30,11 @@ type ReadResult<T> = Result<T, Failure>;
 use crate::model::{err, Res};
 use libc::{c_char, c_int, c_void, mode_t};
 use std::{
-    ffi::{CStr, CString},
+    ffi::{CStr, CString, OsString},
     fs,
     io::Write,
     os::unix::{
-        ffi::OsStrExt,
+        ffi::{OsStrExt, OsStringExt},
         fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     },
     path::{Component, Path, PathBuf},
@@ -76,7 +76,7 @@ impl Drop for Reader {
     }
 }
 impl Reader {
-    fn error(&self) -> Failure {
+    fn error(&self, runner: bool) -> Failure {
         // SAFETY: the reader lives for the entire string copy.
         unsafe {
             let p = archive_error_string(self.0);
@@ -89,6 +89,10 @@ impl Reader {
                     Failure::Password
                 } else if (lower.contains("encrypt") && !lower.contains("unencrypted"))
                     || lower.contains("rar solid archive support unavailable")
+                    // libarchive 3.8 can reject a valid BCJ2 + AES folder before
+                    // reporting encrypted entries. Let 7-Zip verify game archives
+                    // independently. Never retry our path, size or write errors.
+                    || (!runner && lower.trim() == "damaged 7-zip archive")
                 {
                     Failure::Seven
                 } else {
@@ -131,18 +135,30 @@ impl Staging {
         self.kept = true
     }
 }
-fn relative(raw: &str) -> Res<PathBuf> {
-    let s = raw.replace('\\', "/");
-    let p = Path::new(&s);
-    if p.is_absolute()
-        || s.contains(':')
-        || s.is_empty()
-        || p.components()
+fn relative(raw: impl AsRef<[u8]>) -> Res<PathBuf> {
+    // Unix names can contain non-UTF-8 bytes. Check the exact bytes that will
+    // be written so normalization cannot hide separators or merge two names.
+    let mut bytes = raw.as_ref().to_vec();
+    for byte in &mut bytes {
+        if *byte == b'\\' {
+            *byte = b'/';
+        }
+    }
+    let path = PathBuf::from(OsString::from_vec(bytes));
+    if path.is_absolute()
+        || path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(b, 0 | b':'))
+        || path.as_os_str().is_empty()
+        || path
+            .components()
             .any(|c| !matches!(c, Component::CurDir | Component::Normal(_)))
     {
-        return Err(format!("拒绝压缩包中的不安全路径 {raw}"));
+        return Err(format!("拒绝压缩包中的不安全路径 {}", path.display()));
     }
-    Ok(p.to_owned())
+    Ok(path)
 }
 fn staging(file: &Path, base: &Path, managed: bool) -> Res<Staging> {
     if !base.is_absolute() {
@@ -244,11 +260,11 @@ fn unpack(
         if let Some(secret) = password {
             // Secret owns a NUL-terminated buffer until the reader has been freed.
             if archive_read_add_passphrase(handle, secret.bytes().as_ptr().cast()) != 0 {
-                return Err(r.error());
+                return Err(r.error(runner));
             }
         }
         if archive_read_open_filename(handle, name.as_ptr(), 65536) != 0 {
-            return Err(r.error());
+            return Err(r.error(runner));
         }
         let mut buffer = vec![0u8; 128 * 1024];
         let mut total = 0u64;
@@ -275,7 +291,7 @@ fn unpack(
                     return Ok(found);
                 }
                 0 if !ent.is_null() => {}
-                _ => return Err(r.error()),
+                _ => return Err(r.error(runner)),
             }
             let raw = archive_entry_pathname(ent);
             if raw.is_null() {
@@ -367,7 +383,7 @@ fn unpack(
             loop {
                 let n = archive_read_data(handle, buffer.as_mut_ptr().cast(), buffer.len());
                 if n < 0 {
-                    return Err(r.error());
+                    return Err(r.error(runner));
                 }
                 if n == 0 {
                     break;

@@ -20,7 +20,7 @@
 
 ## 加密压缩包
 
-密码对话框在 src/ui/dialogs/password.rs。src/archive/password.rs 的密码只在本次扫描和展开期间使用，禁止将其写入日志、命令行、游戏元数据或配置。src/archive/seven.rs 通过标准输入传密码，从标准输出读取解压数据。文件路径与写入由星屿检查。默认测试依赖 7-Zip，使用模拟数据。额外的 RAR 验证见 src/tests/encrypted.rs。
+密码对话框在 src/ui/dialogs/password.rs。src/archive/password.rs 的密码只在本次扫描和展开期间使用，禁止将其写入日志、命令行、游戏元数据或配置。src/archive/seven.rs 通过标准输入传密码，从标准输出读取解压数据。文件路径与写入由星屿检查。默认测试依赖 7-Zip，使用模拟数据。BCJ2 与 AES 组合可能在读取清单时触发 libarchive 的 Damaged 7-Zip archive 错误。仅对此类解码错误启用 7-Zip 复核，不允许因路径、链接、大小或写入校验失败而切换解码器。资源路径按原始字节处理，启动程序路径仍需能写入 JSON。相关回归和额外的 RAR 验证见 src/tests/encrypted.rs。
 
 ## 运行器清理
 

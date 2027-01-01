@@ -21,7 +21,7 @@ fn decoder<T>(
     let binary = ["7zz", "7z"]
         .iter()
         .find_map(|n| crate::launch::find(n))
-        .ok_or("此加密压缩包需要 7-Zip。请安装 7zip 后重试。")?;
+        .ok_or("内置解压器无法读取此压缩包。请安装 7-Zip（7z 或 7zz）后重试。")?;
     let mut cmd = Command::new(binary);
     if list {
         cmd.args(["l", "-slt", "-ba"]);
@@ -73,14 +73,15 @@ struct Member {
     encrypted: bool,
     crc: Option<u32>,
 }
-fn manifest(raw: &str) -> ReadResult<Vec<Member>> {
+fn manifest(raw: impl AsRef<[u8]>) -> ReadResult<Vec<Member>> {
     let mut members = Vec::new();
     let mut total = 0u64;
     let mut count = 0;
-    for record in raw.split("\n\n") {
-        let record = record.trim_start_matches('\n');
-        let record = record.strip_prefix("Enter password:\n").unwrap_or(record);
-        if record.is_empty() {
+    // Even with -sccUTF-8, Unix 7-Zip can emit raw filename bytes. Parse
+    // metadata as text, but never round-trip a path through lossy Unicode.
+    let mut lines = raw.as_ref().split(|&b| b == b'\n');
+    while let Some(first) = lines.find(|line| !line.is_empty()) {
+        if count == 0 && first == b"Enter password:" {
             continue;
         }
         count += 1;
@@ -88,14 +89,22 @@ fn manifest(raw: &str) -> ReadResult<Vec<Member>> {
             return Err("压缩包条目过多。".into());
         }
         let mut fields = std::collections::HashMap::new();
-        for line in record.lines() {
+        let mut path = None;
+        for line in std::iter::once(first).chain(lines.by_ref().take_while(|l| !l.is_empty())) {
+            if let Some(value) = line.strip_prefix(b"Path = ") {
+                if path.replace(relative(value)?).is_some() {
+                    return Err("压缩包目录存在重复字段。".into());
+                }
+                continue;
+            }
+            let line = std::str::from_utf8(line).map_err(|_| "无法识别压缩包清单字段。")?;
             let (name, value) = line.split_once(" = ").ok_or("无法安全识别压缩包文件名。")?;
             if fields.insert(name, value).is_some() {
                 return Err("压缩包目录存在重复字段。".into());
             }
         }
         let get = |k: &str| fields.get(k).copied().unwrap_or_default();
-        let path = relative(get("Path"))?;
+        let path = path.ok_or("压缩包中文件名为空。")?;
         let path: PathBuf = path
             .components()
             .filter(|v| matches!(v, std::path::Component::Normal(_)))
@@ -214,7 +223,7 @@ pub(super) fn unpack(
         }
         Ok(bytes)
     })?;
-    let members = manifest(std::str::from_utf8(&list).map_err(|_| "压缩包文件名不是 UTF-8。")?)?;
+    let members = manifest(&list)?;
     if let Some(dir) = dir {
         if password.is_none() && members.iter().any(|m| m.encrypted) {
             return Err(Failure::Password);
@@ -234,6 +243,10 @@ pub(super) fn unpack(
 
 #[test]
 fn manifest_rejects_unsafe_paths_links_and_excessive_sizes() {
+    assert!(manifest(b"Path = \xff\\..\\outside\nSize = 0").is_err());
+    assert!(manifest(b"Path = \0bad\nSize = 0").is_err());
+    assert!(manifest(b"Path = a\nPath = b\nSize = 0").is_err());
+    assert!(manifest(b"Path = \xfe\nSize = 1\nLink = other").is_err());
     for raw in [
         "Path = ../outside\nSize = 4",
         "Path = game\nSize = 2\nAttributes = A lrwxrwxrwx",
