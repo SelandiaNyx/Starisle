@@ -32,7 +32,7 @@ pub(crate) fn folder(g: &Game) -> Res<&Path> {
     if let Some(root) = g.install_dir.as_deref() {
         if root.is_absolute()
             && g.exe.strip_prefix(root).is_ok_and(|rel| {
-                (1..=import::DEPTH).contains(&rel.components().count())
+                (1..=import::WRAPPED_DEPTH).contains(&rel.components().count())
                     && rel
                         .components()
                         .all(|c| matches!(c, std::path::Component::Normal(_)))

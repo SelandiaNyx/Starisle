@@ -323,3 +323,89 @@ fn rescanning_a_partial_collection_only_offers_new_siblings() {
         assert!(known.is_file());
     }
 }
+
+#[test]
+fn archive_wrapper_adds_one_level_only_when_no_shallower_choice_exists() {
+    for (extra, expected) in [
+        (None, Some("外层/发行版/程序/Game.exe")),
+        (Some("外层/另一个/Play.exe"), Some("外层/另一个/Play.exe")),
+        (Some("其他/readme"), None),
+    ] {
+        let t = Temp::make();
+        let src = t.0.join("input");
+        file(&src, "外层/发行版/程序/Game.exe");
+        file(&src, "外层/发行版/程序/www/js/rpg_core.js");
+        file(&src, "外层/发行版/程序/deeper/Helper.exe");
+        if let Some(extra) = extra {
+            file(&src, extra);
+        }
+        let pack = t.0.join("命名.zip");
+        assert!(Command::new("bsdtar")
+            .current_dir(src)
+            .arg("-acf")
+            .arg(&pack)
+            .arg("外层")
+            .args(if t.0.join("input/其他").exists() {
+                vec!["其他"]
+            } else {
+                vec![]
+            })
+            .status()
+            .unwrap()
+            .success());
+        let root = target(&t);
+        let result = import::scan_with(
+            &pack,
+            &root.path,
+            &[],
+            true,
+            Default::default(),
+            Some(&root),
+        );
+        let Some(name) = expected else {
+            assert!(result.is_err());
+            continue;
+        };
+        let pending = result.unwrap();
+        let game = pending.groups[0].choose(None).unwrap();
+        assert!(game.exe.ends_with(name));
+        assert_eq!(game.title, "命名");
+        if extra.is_none() {
+            assert_eq!(game.engine, "RPG Maker MV");
+        }
+        let mut items = vec![game];
+        let plan = Placement::prepare(
+            &t.0.join("db"),
+            &Library::default(),
+            &mut items,
+            vec![pending.stage.unwrap()],
+        )
+        .unwrap();
+        assert_eq!(
+            managed::bulk::folder(&items[0]).unwrap(),
+            root.path.join("命名")
+        );
+        assert!(items[0].exe.is_file());
+        drop(plan);
+        assert!(pack.is_file());
+    }
+}
+
+#[test]
+fn archive_of_archives_explains_next_step_without_extracting() {
+    let t = Temp::make();
+    file(&t.0, "source/inside.7z");
+    let pack = t.0.join("outer.zip");
+    assert!(Command::new("bsdtar")
+        .current_dir(&t.0)
+        .arg("-acf")
+        .arg(&pack)
+        .arg("source")
+        .status()
+        .unwrap()
+        .success());
+    let dest = t.0.join("dest");
+    let msg = import::scan(&pack, &dest, &[], true).err().unwrap();
+    assert!(msg.contains("解开外层"), "{msg}");
+    assert!(pack.is_file() && !dest.exists());
+}

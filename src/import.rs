@@ -326,7 +326,8 @@ pub(crate) fn is_pack(path: &Path) -> bool {
     matches!(ext(path).as_str(), "zip" | "7z" | "rar")
 }
 
-pub const DEPTH: usize = 3;
+const DEPTH: usize = 3;
+pub const WRAPPED_DEPTH: usize = DEPTH + 1;
 fn ignored_dir(part: &std::ffi::OsStr) -> bool {
     let dir = part.to_string_lossy().to_ascii_lowercase();
     dir.starts_with('.')
@@ -394,19 +395,32 @@ pub(crate) fn local_choices(folder: &Path) -> Res<Vec<Game>> {
 
 fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game>> {
     let entries = passwords.entries(file)?;
+    // A distribution may put everything under one outer wrapper. Only use
+    // the extra level when the ordinary search would return no launcher.
+    let wrapped = entries
+        .first()
+        .and_then(|(p, _)| p.iter().next())
+        .is_some_and(|top| {
+            entries
+                .iter()
+                .all(|(p, _)| p.starts_with(top) && p != Path::new(top))
+        });
+    let limit = if wrapped { WRAPPED_DEPTH } else { DEPTH };
+    let mut regular = false;
     let mut seen = HashSet::new();
     let mut launchers = Vec::new();
     let mut dirs = HashSet::new();
     for (path, exec) in &entries {
         // Engine probes never address paths deeper than www/js/... below the launcher.
-        if path.components().count() <= DEPTH + 2 {
+        let depth = path.components().count();
+        if depth <= limit + 2 {
             seen.extend(path.ancestors().take_while(|p| !p.as_os_str().is_empty()));
         }
         let Some(dir) = path.parent() else { continue };
         // Keep raw asset names during extraction. A launcher must also be
         // representable in library.json, just as for local folder imports.
         if path.to_str().is_none()
-            || path.components().count() > DEPTH
+            || depth > limit
             || name(path).starts_with('.')
             || dir.iter().any(ignored_dir)
         {
@@ -416,12 +430,13 @@ fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game
             .or_else(|| (*exec && ext(path).is_empty()).then_some(Runner::Native))
         {
             dirs.insert(dir);
-            launchers.push((path, r));
+            regular |= depth <= DEPTH;
+            launchers.push((path, r, depth));
         }
     }
     let mut games = Vec::new();
-    for (path, r) in launchers {
-        if path.ancestors().skip(2).any(|p| dirs.contains(p)) {
+    for (path, r, depth) in launchers {
+        if (regular && depth > DEPTH) || path.ancestors().skip(2).any(|p| dirs.contains(p)) {
             continue;
         }
         let mut g = Game::create(
@@ -435,6 +450,11 @@ fn packed_games(file: &Path, passwords: &mut archive::Passwords) -> Res<Vec<Game
         if games.len() > 5000 {
             return Err("压缩包内的启动文件超过 5000 个。".into());
         }
+    }
+    if games.is_empty() && entries.iter().any(|(p, _)| is_pack(p)) {
+        return Err(
+            "包内还有压缩包，没有找到可直接启动的程序。请先解开外层，再导入里面的压缩包。".into(),
+        );
     }
     Ok(games)
 }
@@ -654,7 +674,7 @@ pub fn scan_with(
         return Err(if pending.batch {
             "请选择包含多个游戏文件夹或压缩包的上级目录。单个游戏可用「选择启动文件」导入。"
         } else {
-            "压缩包前三层没有找到可用的启动程序。请解压后手动选择启动文件。"
+            "压缩包内没有找到可用的启动程序。请解压后手动选择启动文件。"
         }
         .into());
     }
