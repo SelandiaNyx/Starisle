@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod activity;
+mod browsing;
 mod center;
 mod dialogs;
 mod disks;
@@ -49,6 +50,7 @@ pub struct Ui {
     root: PathBuf,
     tab: Cell<usize>,
     active: RefCell<String>,
+    browser: RefCell<browsing::Browser>,
     running: RefCell<HashSet<String>>,
     starting: RefCell<HashSet<String>>,
     sessions: RefCell<std::collections::HashMap<String, Rc<stop::Active>>>,
@@ -344,6 +346,7 @@ impl Ui {
             root,
             tab: Cell::new(0),
             active: RefCell::default(),
+            browser: RefCell::default(),
             running: RefCell::default(),
             starting: RefCell::default(),
             sessions: RefCell::default(),
@@ -395,6 +398,7 @@ impl Ui {
             }
             glib::Propagation::Proceed
         });
+        ui.track_viewport();
         ui.build();
         ui.observe_versions();
         ui.watch_roots();
@@ -486,6 +490,7 @@ impl Ui {
         self.search.set_margin_start(30);
         bar.append(&self.search);
         bar.append(&space());
+        bar.append(&self.browse_shortcut());
         let import = btn("plus", "导入游戏", "primary", 2);
         import.set_valign(Align::Center);
         import.set_margin_end(22);
@@ -512,7 +517,13 @@ impl Ui {
         let ui = self.clone();
         import.connect_clicked(move |_| ui.import_menu());
         let ui = self.clone();
-        self.search.connect_search_changed(move |_| ui.reset());
+        self.search.connect_search_changed(move |_| {
+            if ui.tab.get() < TABS.len() {
+                ui.render()
+            } else {
+                ui.reset()
+            }
+        });
         let ui = self.clone();
         self.search.connect_stop_search(move |s| {
             s.set_text("");
@@ -572,8 +583,7 @@ impl Ui {
         true
     }
     fn reset(self: &App) {
-        self.sc.vadjustment().set_value(0.);
-        self.render()
+        self.render_page(true)
     }
     fn sidebar(self: &App, db: &Library) {
         clear(&self.side);
@@ -696,8 +706,12 @@ impl Ui {
         self.side.append(&nav);
     }
     fn render(self: &App) {
+        self.render_page(false)
+    }
+    fn render_page(self: &App, reset: bool) {
         let db = self.lib.borrow();
         let query = self.search.text().trim().to_lowercase();
+        self.begin_page(&db, &query, reset);
         self.sidebar(&db);
         clear(&self.body);
         self.runtimes.detach();
@@ -792,7 +806,7 @@ impl Ui {
             .find(|g| g.id == *self.active.borrow())
             .or_else(|| games.first())
         {
-            self.hero(Some(first))
+            self.show_hero(first)
         }
         let head = h(12);
         head.set_margin_bottom(17);
@@ -887,7 +901,7 @@ impl Ui {
         }
     }
     fn welcome(self: &App) {
-        self.hero(None);
+        self.body.append(&self.hero(None));
         let section = txt("添加第一款游戏", "h1");
         section.set_margin_bottom(18);
         self.body.append(&section);
@@ -929,7 +943,7 @@ impl Ui {
         hint.append(&txt("也可以将文件或文件夹直接拖到窗口中", "muted"));
         self.body.append(&hint);
     }
-    fn hero(self: &App, g: Option<&Game>) {
+    fn hero(self: &App, g: Option<&Game>) -> gtk::Overlay {
         let ov = art(g, if g.is_none() { 282 } else { 226 }, true);
         ov.add_css_class("hero");
         ov.set_margin_bottom(27);
@@ -969,9 +983,7 @@ impl Ui {
             content.append(&one(&details.join("    ·    "), "sub"));
             actions.append(&self.game_action(g, false));
             let settings = btn("tune", "游戏设置", "", 6);
-            let ui = self.clone();
-            let g = g.clone();
-            settings.connect_clicked(move |_| ui.edit(g.clone(), false, None));
+            self.bind_settings(&settings, g);
             actions.append(&settings);
         } else {
             content.append(&txt("本地游戏库", "kicker"));
@@ -984,27 +996,38 @@ impl Ui {
         }
         content.append(&actions);
         ov.add_overlay(&content);
-        self.body.append(&ov);
+        ov
     }
     fn favorite(self: &App, g: &Game) -> Button {
-        let b = tool(
-            "heart",
-            if g.favorite {
+        fn paint(b: &Button, favorite: bool) {
+            let tip = if favorite {
                 "取消收藏"
             } else {
                 "加入收藏"
-            },
-            if g.favorite { 5 } else { 6 },
-        );
+            };
+            b.set_child(Some(&icon("heart", 18, if favorite { 5 } else { 6 })));
+            b.set_tooltip_text(Some(tip));
+            b.update_property(&[gtk::accessible::Property::Label(tip)]);
+        }
+        let b = Button::new();
+        b.add_css_class("flat");
+        paint(&b, g.favorite);
         let ui = self.clone();
         let id = g.id.clone();
-        b.connect_clicked(move |_| {
+        b.connect_clicked(move |button| {
+            let mut favorite = false;
             if ui.update(|db| {
                 if let Some(g) = db.games.iter_mut().find(|g| g.id == id) {
-                    g.favorite = !g.favorite
+                    g.favorite = !g.favorite;
+                    favorite = g.favorite;
                 }
             }) {
-                ui.render()
+                if ui.tab.get() == 1 {
+                    ui.render()
+                } else {
+                    paint(button, favorite);
+                    ui.sidebar(&ui.lib.borrow());
+                }
             }
         });
         b
@@ -1013,19 +1036,12 @@ impl Ui {
         let ui = self.clone();
         let id = g.id.clone();
         b.set_tooltip_text(Some(&format!("查看 {}", g.display_title())));
-        b.connect_clicked(move |_| {
-            ui.active.replace(id.clone());
-            ui.sc.vadjustment().set_value(0.);
-            ui.render()
-        });
+        b.connect_clicked(move |_| ui.select_game(&id));
     }
     fn card(self: &App, g: &Game) -> Row {
         let card = area(V, 0, "card");
         card.set_width_request(203);
         card.set_overflow(gtk::Overflow::Hidden);
-        if *self.active.borrow() == g.id {
-            card.add_css_class("on")
-        }
         let ov = gtk::Overlay::new();
         let b = Button::new();
         b.add_css_class("poster");
@@ -1052,17 +1068,49 @@ impl Ui {
         detail.set_hexpand(true);
         self.select(&detail, g);
         meta.append(&detail);
-        meta.append(&self.game_action(g, true));
+        let action = self.game_action(g, true);
+        meta.append(&action);
+        self.register_tile(g, &card, action, None);
         meta.append(&self.gear(g));
         card.append(&meta);
         card
     }
     fn gear(self: &App, g: &Game) -> Button {
         let b = tool("tune", "游戏设置", 0);
-        let ui = self.clone();
-        let game = g.clone();
-        b.connect_clicked(move |_| ui.edit(game.clone(), false, None));
+        self.bind_settings(&b, g);
         b
+    }
+    fn bind_settings(self: &App, button: &Button, g: &Game) {
+        let ui = self.clone();
+        let id = g.id.clone();
+        button.connect_clicked(move |_| {
+            let current = ui
+                .lib
+                .borrow()
+                .games
+                .iter()
+                .find(|game| game.id == id)
+                .cloned();
+            if let Some(game) = current {
+                ui.edit(game, false, None);
+            }
+        });
+    }
+    fn list_details(g: &Game) -> String {
+        if g.last_play > 0 {
+            format!(
+                "{}   ·   {}   ·   上次 {}",
+                if g.engine.is_empty() {
+                    g.runner.name()
+                } else {
+                    &g.engine
+                },
+                duration(g.seconds),
+                activity::last(g.last_play)
+            )
+        } else {
+            g.engine.clone()
+        }
     }
     fn list_row(self: &App, g: &Game) -> Row {
         let row = area(H, 0, "card");
@@ -1079,28 +1127,22 @@ impl Ui {
         let details = v(4);
         details.set_valign(Align::Center);
         details.append(&game_heading(g, "h3"));
-        let detail = if g.last_play > 0 {
-            format!(
-                "{}   ·   {}   ·   上次 {}",
-                if g.engine.is_empty() {
-                    g.runner.name()
-                } else {
-                    &g.engine
-                },
-                duration(g.seconds),
-                activity::last(g.last_play)
-            )
-        } else {
-            g.engine.clone()
-        };
-        details.append(&one(&detail, "small"));
-        box_.append(&details);
+        let subtitle = one(&Self::list_details(g), "small");
+        details.append(&subtitle);
+        let title = Button::new();
+        title.add_css_class("cardbtn");
+        title.set_hexpand(true);
+        title.set_child(Some(&details));
+        self.select(&title, g);
+        box_.append(&title);
         let r = txt(g.runner.name(), "muted");
         r.add_css_class(g.runner.slug());
         r.set_width_request(85);
         box_.append(&r);
         box_.append(&self.favorite(g));
-        box_.append(&self.game_action(g, true));
+        let action = self.game_action(g, true);
+        box_.append(&action);
+        self.register_tile(g, &row, action, Some(subtitle));
         box_.append(&self.gear(g));
         row
     }
@@ -1121,8 +1163,7 @@ impl Ui {
         }
         self.running.borrow_mut().insert(game.id.clone());
         self.starting.borrow_mut().insert(game.id.clone());
-        self.active.replace(id.into());
-        self.render();
+        self.select_game(id);
         let cfg = self.lib.borrow().config.clone();
         use crate::runtimes::inventory::Choice;
         let actual = Choice::for_game(&game, &Choice::defaults(&cfg));
@@ -1152,7 +1193,7 @@ impl Ui {
                 Err(e) => {
                     ui.runtimes.live.borrow_mut().remove(&game.id);
                     ui.running.borrow_mut().remove(&game.id);
-                    ui.render();
+                    ui.refresh_game(&game.id, false);
                     ui.launch_problem(&game, &e);
                 }
             }
@@ -1191,7 +1232,7 @@ impl Ui {
                 g.sessions = g.sessions.saturating_add(1)
             }
         });
-        self.render();
+        self.refresh_game(id, true);
         let ui = self.clone();
         let mut counted = 0;
         let mut next_save = 15 * 60;
@@ -1251,69 +1292,11 @@ impl Ui {
                 }
             });
             ui.auto_save(&game, crate::saves::Reason::Exit);
-            ui.render();
+            ui.refresh_game(&game.id, true);
             if stopped {
                 ui.notify(&format!("已停止「{}」", game.display_title()));
             }
             glib::ControlFlow::Break
         });
     }
-}
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires GTK display and isolated D-Bus session"]
-fn library_shows_all_matching_games() {
-    gtk::init().unwrap();
-    let app = gtk::Application::builder()
-        .flags(gio::ApplicationFlags::NON_UNIQUE)
-        .build();
-    app.register(gio::Cancellable::NONE).unwrap();
-    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
-    let mut db = Library::default();
-    db.config.disable_tray = true;
-    let ui = Ui::new(&app, root.clone(), db);
-    // Populate after startup so this test doesn't schedule scans or write a library.
-    ui.lib.borrow_mut().games = (0..73)
-        .map(|i| {
-            let mut game = Game::create(
-                root.join(format!("{i}/start")),
-                format!("Game {i:02}"),
-                String::new(),
-                Runner::Native,
-            );
-            game.favorite = i % 2 == 0;
-            if i < 49 {
-                game.tags.push("featured".into());
-            }
-            game
-        })
-        .collect();
-    for list in [false, true] {
-        ui.lib.borrow_mut().list = list;
-        for (tab, query, expected) in [
-            (0, "", 73),
-            (1, "", 37),
-            (0, "featured", 49),
-            (0, "Game 00", 1),
-        ] {
-            ui.tab.set(tab);
-            ui.search.set_text(query);
-            ui.reset();
-            let actual = if list {
-                // The header and selected game precede the individual rows.
-                ui.body.observe_children().n_items() - 2
-            } else {
-                ui.body
-                    .last_child()
-                    .unwrap()
-                    .downcast::<gtk::FlowBox>()
-                    .unwrap()
-                    .observe_children()
-                    .n_items()
-            };
-            assert_eq!(actual, expected, "list={list} tab={tab} query={query}");
-        }
-    }
-    ui.win.close();
 }

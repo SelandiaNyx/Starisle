@@ -95,7 +95,6 @@ impl Ui {
         self.saves.confirm.take();
         self.saves.checked.borrow_mut().clear();
         self.search.set_text("");
-        self.sc.vadjustment().set_value(0.);
         self.scan_saves()
     }
     fn save_refresh(self: &App) {

@@ -49,8 +49,8 @@ button.action:hover,button.cardbtn:hover{background:#1b2939;border-color:#53728a
 .purple{background:#2c2744;}
 .blue{background:#1c3049;}
 .card{background:#18212d;border:1px solid #283647;border-radius:13px;}
-.card.on{border:1px solid #65d8be;}
 .card:hover{border-color:#59738c;}
+.card.on,.card.on:hover{border-color:#65d8be;background:#193136;}
 button.poster{border:none;border-radius:0;padding:0;background:#1b2941;min-height:0;}
 button.poster:hover{opacity:.9;}
 button.shot{background:rgba(13,21,36,.77);border:none;padding:5px;border-radius:16px;}

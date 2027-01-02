@@ -77,17 +77,33 @@ impl Ui {
                 s.stopping.set(None);
                 s.requested.set(false);
                 drop(sessions);
-                self.render();
+                self.refresh_game(id, false);
                 self.notify("仍有进程未退出，已保留运行状态。可重试停止或检查运行前缀。");
             }
         }
     }
 
     pub(super) fn game_action(self: &App, g: &Game, compact: bool) -> Button {
-        let active = self.sessions.borrow().get(&g.id).cloned();
+        let button = Button::new();
+        self.paint_action(&button, g, compact);
+        let ui = self.clone();
+        let id = g.id.clone();
+        let title = g.display_title();
+        button.connect_clicked(move |_| {
+            let active = ui.sessions.borrow().get(&id).cloned();
+            if let Some(session) = active {
+                ui.ask_stop(&id, &title, &session);
+            } else {
+                ui.play(&id);
+            }
+        });
+        button
+    }
+
+    pub(super) fn paint_action(&self, button: &Button, g: &Game, compact: bool) {
+        let stop = self.sessions.borrow().contains_key(&g.id);
         let waiting = self.starting.borrow().contains(&g.id);
         let stopping = self.stopping(&g.id);
-        let stop = active.is_some();
         let text = if waiting {
             "启动中"
         } else if stopping {
@@ -97,39 +113,35 @@ impl Ui {
         } else {
             "启动游戏"
         };
-        let button = if stop {
-            let button = Button::new();
-            let row = h(8);
-            row.set_halign(Align::Center);
-            row.set_valign(Align::Center);
-            let symbol = gtk::Image::from_icon_name("media-playback-stop-symbolic");
-            symbol.set_pixel_size(17);
-            row.append(&symbol);
-            if !compact {
-                row.append(&txt(text, ""));
-            }
-            button.set_child(Some(&row));
-            button.add_css_class(if compact { "stop-icon" } else { "danger" });
-            button
-        } else if compact {
-            tool("play", text, 1)
-        } else {
-            btn("play", text, "primary", 2)
+        let row = h(8);
+        row.set_halign(Align::Center);
+        row.set_valign(Align::Center);
+        let style = match (stop, compact) {
+            (true, true) => "stop-icon",
+            (true, false) => "danger",
+            (false, true) => "flat",
+            (false, false) => "primary",
         };
+        if waiting || stopping {
+            let spin = gtk::Spinner::new();
+            spin.set_size_request(18, 18);
+            spin.start();
+            row.append(&spin);
+        } else if stop {
+            let symbol = gtk::Image::from_icon_name("media-playback-stop-symbolic");
+            symbol.set_pixel_size(18);
+            row.append(&symbol);
+        } else {
+            row.append(&icon("play", 18, if compact { 1 } else { 2 }));
+        }
+        if !compact {
+            row.append(&txt(text, ""));
+        }
+        button.set_child(Some(&row));
+        button.set_css_classes(&[style]);
         button.set_sensitive(!waiting && !stopping);
         button.set_tooltip_text(Some(&format!("{} · {}", text, g.display_title())));
         button.update_property(&[gtk::accessible::Property::Label(text)]);
-        let ui = self.clone();
-        let id = g.id.clone();
-        let title = g.display_title();
-        button.connect_clicked(move |_| {
-            if let Some(session) = &active {
-                ui.ask_stop(&id, &title, session);
-            } else {
-                ui.play(&id);
-            }
-        });
-        button
     }
 
     fn ask_stop(self: &App, id: &str, title: &str, session: &Rc<Active>) {
@@ -178,7 +190,7 @@ impl Ui {
                     Ok(()) => {
                         session.stopping.set(Some(Instant::now()));
                         session.requested.set(true);
-                        ui.render();
+                        ui.refresh_game(&id, false);
                     }
                     Err(_) => ui.notify("进程已退出或无法接收停止请求，正在检查状态。"),
                 }
