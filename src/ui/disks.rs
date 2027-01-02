@@ -553,7 +553,7 @@ impl Ui {
         label.set_margin_top(11);
         label.set_margin_bottom(12);
         self.body.append(&label);
-        for g in games.iter().take(self.limit.get()) {
+        for g in games {
             let p = panel();
             let line = h(12);
             margins(&line, 14, 10);
@@ -580,14 +580,13 @@ impl Ui {
             }
             let move_game = btn("", "迁移…", "", 0);
             let ui = self.clone();
-            let target = (*g).clone();
+            let target = g.clone();
             move_game.set_sensitive(!self.drives.scanning.get());
             move_game.connect_clicked(move |_| ui.move_dialog(&target));
             line.append(&move_game);
             p.append(&line);
             self.body.append(&p)
         }
-        self.more(games.len())
     }
     fn root_cards(self: &App, db: &Library) {
         let info = self.drives.roots.borrow();
@@ -734,7 +733,13 @@ impl Ui {
             }
         });
         self.body.append(&button);
-        for (path, _) in p.files.iter().take(self.limit.get()) {
+        self.cleanup_files(p, 0);
+    }
+    // A cleanup plan can contain many thousands of individual files.
+    // Append to this preview in place without rebuilding the whole page.
+    fn cleanup_files(self: &App, plan: &clean::Plan, start: usize) {
+        const BATCH: usize = 24;
+        for (path, _) in plan.files.iter().skip(start).take(BATCH) {
             let card = panel();
             let label = wrapped(&path.display().to_string(), "small");
             label.set_selectable(true);
@@ -742,7 +747,18 @@ impl Ui {
             card.append(&label);
             self.body.append(&card)
         }
-        self.more(count)
+        let next = start + BATCH;
+        if next < plan.files.len() {
+            let more = btn("", "显示更多文件", "", 0);
+            let ui = self.clone();
+            more.connect_clicked(move |b| {
+                if let Some(plan) = ui.drives.orphan.borrow().as_ref() {
+                    ui.body.remove(b);
+                    ui.cleanup_files(plan, next);
+                }
+            });
+            self.body.append(&more);
+        }
     }
 }
 

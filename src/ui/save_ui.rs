@@ -611,17 +611,8 @@ impl Ui {
             label.set_margin_top(42);
             self.body.append(&label);
         }
-        for g in games.iter().take(self.limit.get()) {
+        for g in games {
             self.save_row(g, rows.get(&g.id), db.saves.auto_keep)
-        }
-        if games.len() > self.limit.get() {
-            let more = button("显示更多游戏", "");
-            let ui = self.clone();
-            more.connect_clicked(move |_| {
-                ui.limit.set(ui.limit.get() + LIMIT);
-                ui.render()
-            });
-            self.body.append(&more)
         }
     }
     fn save_row(self: &App, g: &Game, report: Option<&Report>, default_limit: u16) {

@@ -64,7 +64,9 @@ cargo build --locked --release
 STARISLE_HOME="$(mktemp -d)" dbus-run-session -- ./target/release/starisle
 ```
 
-最后一条命令在独立的临时数据目录和 D-Bus 会话内启动，适合测试导入与更新。使用自建模拟游戏和前缀。Git 仓库只备份软件项目，调试记录、真实游戏、存档、私有配置、前缀、组件仓库与运行器留在用户的数据目录。分享日志前检查用户名、私有路径和参数。
+在有图形显示的环境中，可用 `STARISLE_HOME="$(mktemp -d)" dbus-run-session -- cargo test --locked --release --bin starisle library_shows_all_matching_games -- --ignored` 验证网格、列表、收藏和搜索结果超过原分页上限时的显示数量。
+
+上面代码块的最后一条命令在独立的临时数据目录和 D-Bus 会话内启动，适合测试导入与更新。使用自建模拟游戏和前缀。Git 仓库只备份软件项目，调试记录、真实游戏、存档、私有配置、前缀、组件仓库与运行器留在用户的数据目录。分享日志前检查用户名、私有路径和参数。
 
 ## 托盘与启动器更新
 

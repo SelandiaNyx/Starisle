@@ -1,4 +1,4 @@
-# 星屿使用指南 · 1.10.0
+# 星屿使用指南 · 1.10.1
 
 [返回首页](README.md) · [管理运行环境](#运行环境) · [存档管理](#存档管理中心) · [硬盘与空间](#硬盘与空间) · [启动诊断](#统计与故障排查) · [源码构建](#文件和开发)
 
@@ -15,13 +15,13 @@ curl -fsSL https://raw.githubusercontent.com/SelandiaNyx/Starisle/main/install.s
 脚本使用 Bash、curl、sha256sum 和 bsdtar 或 tar，仅安装到当前用户目录，不会自动安装系统依赖。也可以先[查看脚本](https://github.com/SelandiaNyx/Starisle/blob/main/install.sh)，下载后用 `bash install.sh --online` 运行。安装完成后搜索「星屿」或执行 `~/.local/bin/starisle`。日常更新推荐使用「软件更新」页面，以保留可回退的版本。
 
 - 如果下载失败，请从[发布页](https://github.com/SelandiaNyx/Starisle/releases/latest)下载免安装包和同版本的 `SHA256SUMS`，在下载目录运行 `sha256sum -c --ignore-missing SHA256SUMS`。确认对应文件显示 OK 后再解压。
-- V1.10.0 预编译程序使用 glibc 2.39 中的符号，依赖 GTK 4 和 libarchive。出现 `GLIBC_* not found` 或缺少共享库时，请检查本机依赖，或按[源码构建](#文件和开发)在本机编译。安装运行环境与应用内更新还需要 bsdtar。
+- V1.10.1 预编译程序使用 glibc 2.39 中的符号，依赖 GTK 4 和 libarchive。出现 `GLIBC_* not found` 或缺少共享库时，请检查本机依赖，或按[源码构建](#文件和开发)在本机编译。安装运行环境与应用内更新还需要 bsdtar。
 
-- Arch Linux x86-64 用户可在安装包所在目录执行 `sudo pacman -U ./starisle-1.10.0-1-x86_64.pkg.tar.zst`。软件包会添加应用菜单入口。
+- Arch Linux x86-64 用户可在安装包所在目录执行 `sudo pacman -U ./starisle-1.10.1-1-x86_64.pkg.tar.zst`。软件包会添加应用菜单入口。
 - 免安装包解压后可直接启动，或执行 `./install.sh` 安装到当前用户的 `~/.local/bin` 并添加菜单入口。安装脚本不会安装系统依赖。
 - 升级时先关闭旧版。首次载入旧格式配置会保留 `library.before-1.0.json`。这份文件只备份游戏库配置，重要的游戏、存档、前缀和共享仓库请另做备份。已迁移的数据和新设置请使用 1.0 或更高版本读取。
 
-[查看 1.10.0 的兼容性验证结果和适用范围](COMPATIBILITY.md)
+[查看 1.10.1 的兼容性验证结果和适用范围](COMPATIBILITY.md)
 
 从 Git 克隆后先按文末说明构建并执行 `./target/release/starisle`。使用发行包时，在文件管理器中运行同目录下的 `starisle`，或在本目录打开终端执行以下命令。
 
@@ -34,6 +34,8 @@ curl -fsSL https://raw.githubusercontent.com/SelandiaNyx/Starisle/main/install.s
 ```bash
 ./starisle /mnt/games
 ```
+
+游戏库的网格和列表会直接显示全部匹配的游戏。搜索、收藏、标签和合集筛选也适用。存档管理中心、空间统计的游戏位置和游玩排行同样不再分页。
 
 ## 停止游戏
 

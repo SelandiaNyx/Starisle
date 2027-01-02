@@ -264,7 +264,7 @@ impl Ui {
         self.body.append(&head);
         games.sort_by_key(|g| std::cmp::Reverse(g.seconds));
         let max = games.first().map_or(1, |g| g.seconds.max(1));
-        for (i, g) in games.iter().take(self.limit.get()).enumerate() {
+        for (i, g) in games.into_iter().enumerate() {
             let card = panel();
             let row = h(12);
             margins(&row, 14, 11);
@@ -284,24 +284,12 @@ impl Ui {
             ));
             let b = btn("", "启动诊断", "", 0);
             let ui = self.clone();
-            let target = (*g).clone();
+            let target = g.clone();
             b.connect_clicked(move |b| ui.diagnose(&target, &parent(b)));
             row.append(&b);
             row.append(&self.gear(g));
             card.append(&row);
             self.body.append(&card)
-        }
-        self.more(games.len())
-    }
-    pub(super) fn more(self: &App, len: usize) {
-        if len > self.limit.get() {
-            let b = btn("", "显示更多", "", 0);
-            let ui = self.clone();
-            b.connect_clicked(move |_| {
-                ui.limit.set(ui.limit.get() + LIMIT);
-                ui.render()
-            });
-            self.body.append(&b)
         }
     }
     pub(super) fn launch_problem(self: &App, g: &Game, msg: &str) {

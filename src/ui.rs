@@ -36,7 +36,6 @@ const TABS: [(&str, &str); 6] = [
     ("wine", "Wine"),
     ("proton", "Proton"),
 ];
-const LIMIT: usize = 24;
 type App = Rc<Ui>;
 pub struct Ui {
     win: gtk::ApplicationWindow,
@@ -53,7 +52,6 @@ pub struct Ui {
     running: RefCell<HashSet<String>>,
     starting: RefCell<HashSet<String>>,
     sessions: RefCell<std::collections::HashMap<String, Rc<stop::Active>>>,
-    limit: Cell<usize>,
     busy: Cell<bool>,
     storing: Cell<bool>,
     tray: tray::Hub,
@@ -213,10 +211,12 @@ fn art(g: Option<&Game>, height: i32, hero: bool) -> gtk::Overlay {
     let base = v(0);
     base.set_size_request(1, height);
     ov.set_child(Some(&base));
+    // Keep the full library affordable: decode thumbnails at card or row size.
+    let thumb_size = if height > 60 { 560 } else { 208 };
     let mut cover = None;
     if let Some(game) = g {
         if !game.cover.as_os_str().is_empty() {
-            let sz = if hero { 1440 } else { 560 };
+            let sz = if hero { 1440 } else { thumb_size };
             cover = Pixbuf::from_file_at_scale(&game.cover, sz, sz, true)
                 .ok()
                 .map(|p| gdk::Texture::for_pixbuf(&p));
@@ -225,13 +225,19 @@ fn art(g: Option<&Game>, height: i32, hero: bool) -> gtk::Overlay {
     let ic = g.filter(|_| cover.is_none()).and_then(|g| {
         let cached = crate::catalog::icon_path(&crate::storage::data::icon_base(), g);
         if cached.exists() {
-            Pixbuf::from_file_at_scale(cached, 320, 320, true).ok()
+            let size = if hero {
+                320
+            } else {
+                2 * (height - 22).clamp(38, 88)
+            };
+            Pixbuf::from_file_at_scale(cached, size, size, true).ok()
         } else {
             None
         }
     });
     if ic.is_none() && cover.is_none() {
         if let Some(dir) = g.and_then(|game| game.exe.parent()) {
+            let sz = if hero { 1024 } else { thumb_size };
             cover = [
                 "cover.jpg",
                 "cover.png",
@@ -243,7 +249,7 @@ fn art(g: Option<&Game>, height: i32, hero: bool) -> gtk::Overlay {
             .iter()
             .map(|n| dir.join(n))
             .filter(|p| p.is_file() && !p.is_symlink())
-            .find_map(|p| Pixbuf::from_file_at_scale(p, 1024, 1024, true).ok())
+            .find_map(|p| Pixbuf::from_file_at_scale(p, sz, sz, true).ok())
             .map(|p| gdk::Texture::for_pixbuf(&p));
         }
     }
@@ -341,7 +347,6 @@ impl Ui {
             running: RefCell::default(),
             starting: RefCell::default(),
             sessions: RefCell::default(),
-            limit: Cell::new(LIMIT),
             busy: Cell::new(false),
             checking: Cell::new(false),
             storing: Cell::new(false),
@@ -567,7 +572,6 @@ impl Ui {
         true
     }
     fn reset(self: &App) {
-        self.limit.set(LIMIT);
         self.sc.vadjustment().set_value(0.);
         self.render()
     }
@@ -861,36 +865,25 @@ impl Ui {
             self.body.append(&pane);
             return;
         }
-        let flow = gtk::FlowBox::new();
-        flow.set_homogeneous(true);
-        flow.set_selection_mode(gtk::SelectionMode::None);
-        flow.set_column_spacing(17);
-        flow.set_row_spacing(17);
-        flow.set_min_children_per_line(1);
-        flow.set_max_children_per_line(7);
-        flow.set_valign(Align::Start);
-        for g in games.iter().take(self.limit.get()) {
-            if db.list {
+        if db.list {
+            for g in games {
                 let item = self.list_row(g);
                 item.set_margin_bottom(9);
                 self.body.append(&item)
-            } else {
+            }
+        } else {
+            let flow = gtk::FlowBox::new();
+            flow.set_homogeneous(true);
+            flow.set_selection_mode(gtk::SelectionMode::None);
+            flow.set_column_spacing(17);
+            flow.set_row_spacing(17);
+            flow.set_min_children_per_line(1);
+            flow.set_max_children_per_line(7);
+            flow.set_valign(Align::Start);
+            for g in games {
                 flow.append(&self.card(g))
             }
-        }
-        if !db.list {
             self.body.append(&flow)
-        }
-        if games.len() > self.limit.get() {
-            let b = btn("", "加载更多", "", 0);
-            b.set_halign(Align::Center);
-            b.set_margin_top(18);
-            let ui = self.clone();
-            b.connect_clicked(move |_| {
-                ui.limit.set(ui.limit.get() + LIMIT);
-                ui.render()
-            });
-            self.body.append(&b)
         }
     }
     fn welcome(self: &App) {
@@ -1265,4 +1258,62 @@ impl Ui {
             glib::ControlFlow::Break
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires GTK display and isolated D-Bus session"]
+fn library_shows_all_matching_games() {
+    gtk::init().unwrap();
+    let app = gtk::Application::builder()
+        .flags(gio::ApplicationFlags::NON_UNIQUE)
+        .build();
+    app.register(gio::Cancellable::NONE).unwrap();
+    let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let mut db = Library::default();
+    db.config.disable_tray = true;
+    let ui = Ui::new(&app, root.clone(), db);
+    // Populate after startup so this test doesn't schedule scans or write a library.
+    ui.lib.borrow_mut().games = (0..73)
+        .map(|i| {
+            let mut game = Game::create(
+                root.join(format!("{i}/start")),
+                format!("Game {i:02}"),
+                String::new(),
+                Runner::Native,
+            );
+            game.favorite = i % 2 == 0;
+            if i < 49 {
+                game.tags.push("featured".into());
+            }
+            game
+        })
+        .collect();
+    for list in [false, true] {
+        ui.lib.borrow_mut().list = list;
+        for (tab, query, expected) in [
+            (0, "", 73),
+            (1, "", 37),
+            (0, "featured", 49),
+            (0, "Game 00", 1),
+        ] {
+            ui.tab.set(tab);
+            ui.search.set_text(query);
+            ui.reset();
+            let actual = if list {
+                // The header and selected game precede the individual rows.
+                ui.body.observe_children().n_items() - 2
+            } else {
+                ui.body
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::FlowBox>()
+                    .unwrap()
+                    .observe_children()
+                    .n_items()
+            };
+            assert_eq!(actual, expected, "list={list} tab={tab} query={query}");
+        }
+    }
+    ui.win.close();
 }
